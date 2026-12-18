@@ -887,7 +887,8 @@ test('panel tester validates, highlights and clears a locator', async () => {
     document.getElementById('di-result').textContent
   ), { timeout: 5000 }).toContain('1 match');
 
-  expect(await fixturePage.evaluate(() => document.getElementById('save').style.outline)).toContain('2px solid');
+  await expect(fixturePage.locator('#save')).toHaveCSS('outline-width', '2px');
+  await expect(fixturePage.locator('#save')).toHaveCSS('outline-style', 'solid');
 
   await extensionPage.evaluate(() => document.getElementById('di-clear').click());
   await expect.poll(() => fixturePage.evaluate(() =>

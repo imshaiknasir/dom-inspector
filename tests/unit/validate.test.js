@@ -117,16 +117,16 @@ test('validate: highlight applies and clearHighlight restores inline styles', as
     el.style.outline = '1px solid rgb(1, 2, 3)';
     el.style.outlineOffset = '3px';
     DI.validate.highlight([el]);
-    const applied = { outline: el.style.outline, offset: el.style.outlineOffset };
+    // Chromium versions serialize shorthand CSS in different orders.
+    const read = () => [el.style.outlineWidth, el.style.outlineStyle, el.style.outlineColor, el.style.outlineOffset];
+    const applied = read();
     DI.validate.clearHighlight();
-    const restored = { outline: el.style.outline, offset: el.style.outlineOffset };
+    const restored = read();
     el.removeAttribute('style');
     return { applied, restored };
   });
-  assert.equal(out.applied.outline, '2px solid rgb(255, 90, 31)');
-  assert.equal(out.applied.offset, '1px');
-  assert.equal(out.restored.outline, '1px solid rgb(1, 2, 3)');
-  assert.equal(out.restored.offset, '3px');
+  assert.deepEqual(out.applied, ['2px', 'solid', 'rgb(255, 90, 31)', '1px']);
+  assert.deepEqual(out.restored, ['1px', 'solid', 'rgb(1, 2, 3)', '3px']);
 });
 
 test('validate: index XPath is detected and counted', async () => {
@@ -233,13 +233,13 @@ test('validate: highlight caps marks and skips detached nodes', async () => {
       const detached = document.createElement('div');
       detached.style.outline = '1px solid red';
       DI.validate.highlight(nodes.concat([detached]));
-      const marked = nodes.filter((node) => node.style.outline.includes('2px solid')).length;
-      const detachedOutline = detached.style.outline;
+      const marked = nodes.filter(({style}) => style.outlineWidth === '2px' && style.outlineStyle === 'solid').length;
+      const detachedOutline = [detached.style.outlineWidth, detached.style.outlineStyle, detached.style.outlineColor];
       DI.validate.clearHighlight();
-      const cleared = nodes.filter((node) => node.style.outline.includes('2px solid')).length;
+      const cleared = nodes.filter(({style}) => style.outlineWidth || style.outlineStyle || style.outlineColor).length;
       return { marked, detachedOutline, cleared };
     });
-    assert.deepEqual(out, { marked: 500, detachedOutline: '1px solid red', cleared: 0 });
+    assert.deepEqual(out, { marked: 500, detachedOutline: ['1px', 'solid', 'red'], cleared: 0 });
   } finally {
     await local.close();
   }
