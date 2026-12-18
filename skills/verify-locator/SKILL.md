@@ -160,22 +160,16 @@ unique example.
   one element matched.
 - `type` is the detected or forced language. Keep it for the next call when you
   use `heal_locator`.
-- `matches` is capped by `maxMatches`; `matchCount` is the true count in the
-  frame that resolved the locator. CSS/XPath resolution falls back to a
-  same-origin iframe when the main frame has no match, so counts are not
-  aggregated across several frames.
-- `frame` names the child frame URL when resolution fell back into a
-  same-origin iframe. A `frameLocator(...)` Playwright expression is resolved
-  from the main frame and may report `frame: null` while still matching inside
-  the frame.
+- `maxMatches` caps sample descriptions only. For CSS and XPath, `scope: "accessible-frames"` counts matches in the main document and reachable same-origin frames. CSS includes open shadow roots. For Playwright, `scope: "main-frame"` starts at the page and follows explicit frame steps.
+- Each sample's `frame` is its child document URL or null for the main page. The top-level `frame` is populated for a unique child result. Frame URLs can repeat.
 - `error` is a parser/runtime message; it is not thrown as a tool error.
 
 ## Decision rules
 
 | Result | Next action |
 | --- | --- |
-| `unique: true` | Use the locator. Stop. |
-| `matchCount > 1` | `heal_locator` with `index` selecting the intended element. |
+| `unique: true` | Check target identity and frame scope before using the locator. |
+| `matchCount > 1` | Check frame scope before healing. A repair index may be local to one frame. |
 | `ok: false`, parser error | `heal_locator` first; it normalizes before falling back. |
 | `matchCount: 0`, valid syntax | `heal_locator`; if that returns `status: "not-found"`, use `generate_locators` with `text` or `coordinates`. |
 

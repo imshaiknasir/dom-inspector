@@ -1,6 +1,6 @@
 {
   "name": "dom-inspector-extension",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Clean-room MV3 element locator inspector",
   "scripts": {
@@ -9,7 +9,8 @@
     "test:e2e": "playwright test",
     "install:browsers": "playwright install chromium",
     "mcp:start": "node mcp/server.js",
-    "test:mcp": "node --test --test-concurrency=1 tests/mcp/*.test.js"
+    "test:mcp": "node --test --test-concurrency=1 tests/mcp/*.test.js",
+    "package:extension": "node scripts/package-extension.js"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

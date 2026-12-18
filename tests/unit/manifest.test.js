@@ -58,12 +58,9 @@ test('manifest: panel, devtools and worker files exist', () => {
 
 test('manifest: permissions are explicit and avoid unused sensitive grants', () => {
   const permissions = manifest.permissions || [];
-  for (const needed of ['activeTab', 'scripting', 'storage', 'sidePanel', 'clipboardWrite']) {
-    assert.ok(permissions.includes(needed), 'missing permission ' + needed);
-  }
-  assert.ok(!permissions.includes('cookies'));
-  assert.ok(!permissions.includes('<all_urls>'));
-  assert.ok((manifest.host_permissions || []).includes('<all_urls>'));
+  assert.deepEqual([...permissions].sort(),
+    ['clipboardWrite', 'contextMenus', 'scripting', 'sidePanel', 'storage'].sort());
+  assert.deepEqual(manifest.host_permissions, ['<all_urls>']);
 });
 
 test('manifest: keyboard command opens the action', () => {
@@ -83,6 +80,7 @@ test('manifest: generator scripts load in dependency order', () => {
     'src/content/formats.js',
     'src/content/validate.js',
     'src/content/repair.js',
+    'src/content/insights.js',
     'src/content/picker.js'
   ];
   assert.deepEqual(files, order);

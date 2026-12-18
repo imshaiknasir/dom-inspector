@@ -3,6 +3,8 @@
   const DI = (globalThis.DI = globalThis.DI || {});
   const U = DI.util;
 
+  const testIdAttribute = () => (typeof DI.preferences?.testId === "string" && DI.preferences.testId.trim()) || "data-testid";
+  const version = () => Number.isFinite(DI.preferences?.version) ? DI.preferences.version : 49;
   const SECTIONING = new Set(["ARTICLE", "ASIDE", "MAIN", "NAV", "SECTION"]);
 
   const hasSectioningAncestor = (el) => {
@@ -256,8 +258,6 @@
   };
 
   const accessibleName = (el) => {
-    const aria = U.attr(el, "aria-label");
-    if (aria) return aria;
     const labelledBy = U.attr(el, "aria-labelledby");
     if (labelledBy) {
       const root = el.getRootNode ? el.getRootNode() : document;
@@ -267,6 +267,8 @@
       }).join(" ").trim();
       if (text) return text;
     }
+    const aria = U.attr(el, "aria-label");
+    if (aria) return aria;
     const fromLabel = labelFor(el);
     if (fromLabel) return fromLabel;
     const tag = U.tagOf(el);
@@ -413,6 +415,7 @@
     const wanted = exact ? rawWanted : U.normalizeText(rawWanted);
     const needle = exact ? wanted : wanted.toLowerCase();
     return allElements(root).filter((el) => {
+      if (!el.hasAttribute(name)) return false;
       const rawActual = U.rawAttr(el, name);
       if (exact) return rawActual === needle; // exact matches do not normalize
       return U.normalizeText(rawActual).toLowerCase().includes(needle);
@@ -424,7 +427,43 @@
     return regex.test(text);
   };
 
+  // Restrict regexes to a linear-time subset of JavaScript's backtracking engine.
+  // One quantified atom is allowed; quantified groups, assertions and backreferences are not.
+  const safeRegex = (source, flags = "") => {
+    if (source.length > 256) return false;
+    let inClass = false, repeats = 0, previous = "";
+    for (let i = 0; i < source.length; i++) {
+      const ch = source[i];
+      if (ch === "\\") {
+        const next = source[++i];
+        if (!next || /[1-9k]/.test(next)) return false;
+        previous = "atom"; continue;
+      }
+      if (inClass) { if (ch === "]") { inClass = false; previous = "atom"; } continue; }
+      if (ch === "[") { inClass = true; continue; }
+      if (ch === "(" && source[i + 1] === "?") {
+        if (source[i + 2] !== ":") return false;
+        i += 2; previous = "open"; continue;
+      }
+      if (ch === "*" || ch === "+" || ch === "?" || ch === "{") {
+        if (ch === "{") {
+          const match = source.slice(i).match(/^\{(\d+)(?:,(\d*))?\}/);
+          if (!match) return false;
+          if (Number(match[1]) > 100 || (match[2] && Number(match[2]) > 100)) return false;
+          i += match[0].length - 1;
+        }
+        if (previous !== "atom" || ++repeats > 1) return false;
+        previous = "repeat"; continue;
+      }
+      if (ch === ")") previous = "group";
+      else if (ch === "(" || ch === "|" || ch === "^" || ch === "$") previous = "other";
+      else previous = "atom";
+    }
+    return !inClass && (!repeats || (source.startsWith("^") && !source.includes("|") && !flags.includes("m")));
+  };
+
   const buildRegex = (body, flags) => {
+    if (!safeRegex(body, flags)) return null;
     try { return new RegExp(body.replace(/\\\//g, "/"), flags); } catch (_) { return null; }
   };
 
@@ -445,6 +484,11 @@
       value += ch;
     }
     return null;
+  };
+
+  const roleNameArgument = expr => {
+    const prefix = /\bname\s*:\s*/.exec(expr);
+    return prefix ? readQuoted(expr, prefix.index + prefix[0].length) : null;
   };
 
   const parseLocatorCall = (expr) => {
@@ -476,7 +520,7 @@
       const re = buildRegex(regex[1], regex[2]);
       return re ? { regex: re } : null;
     }
-    const quoted = value.match(/^(['"])([\s\S]*)\1$/);
+    const quoted = value.match(/^(['"\x60])([\s\S]*)\1$/);
     return { text: U.unescapeString(quoted ? quoted[2] : value) };
   };
 
@@ -497,193 +541,11 @@
     return true;
   };
 
-  const countLabelRegex = (regex, root) => {
-    const seen = new Set();
-    const add = (el) => { if (el) seen.add(el); };
-    for (const el of allElements(root)) {
-      if (U.tagOf(el) === "label") {
-        if (testRegex(regex, U.normalizeText(el.textContent))) {
-          const id = el.getAttribute("for");
-          if (id) add((el.getRootNode ? el.getRootNode() : document).getElementById(id));
-          else add(el.querySelector("input, select, textarea"));
-        }
-      }
-      const aria = U.attr(el, "aria-label");
-      if (aria && testRegex(regex, aria)) add(el);
-      const by = labelledByText(el);
-      if (by && testRegex(regex, by)) add(el);
-    }
-    return seen.size;
-  };
-
+  // validate.js loads after this module in the extension and MCP bundles. Resolve
+  // lazily so the shared parser is available when a locator is counted.
   const countExpr = (expr, root = document) => {
-    const modifier = expr.match(/\.(first|last|nth)\((\d*)\)$/);
-    if (modifier) {
-      const base = expr.slice(0, modifier.index);
-      const total = countExpr(base, root);
-      if (modifier[1] === "first" || modifier[1] === "last") return total > 0 ? 1 : 0;
-      return Number(modifier[2]) < total ? 1 : 0;
-    }
-
-    const applyFilterOptions = (elements, options) => {
-      let out = elements;
-      const textProp = options.match(/(hasNotText|hasText)\s*:\s*(\/(?:\\.|[^/])+\/[gimsuy]*|'[^']*'|"[^"]*")/);
-      if (textProp) {
-        const spec = parseTextFilter(textProp[2]);
-        if (!spec) return null;
-        const negate = textProp[1] === "hasNotText";
-        out = out.filter((el) => matchesHasText(el, spec) !== negate);
-      }
-      const visible = options.match(/visible\s*:\s*(true|false)/);
-      if (visible) out = out.filter((el) => U.isVisible(el) === (visible[1] === "true"));
-      return out;
-    };
-    const filterMatch = expr.match(/\.filter\(\s*\{([^}]*)\}\s*\)/);
-    if (filterMatch && filterMatch.index > 0) {
-      const baseExpr = expr.slice(0, filterMatch.index);
-      const elements = DI.validate && DI.validate.resolve
-        ? DI.validate.resolve("playwright", baseExpr).elements
-        : [];
-      const filtered = applyFilterOptions(elements, filterMatch[1]);
-      return filtered ? filtered.length : 0;
-    }
-    const locatorOption = expr.match(/locator\(\s*(['"])([\s\S]*?)\1\s*,\s*\{([^}]*)\}\s*\)\s*$/);
-    if (locatorOption) {
-      let base = [];
-      try { base = U.deepQueryAll(locatorOption[2], root); } catch (_) { base = []; }
-      const filtered = applyFilterOptions(base, locatorOption[3]);
-      return filtered ? filtered.length : 0;
-    }
-
-    if (/getByRole\(/.test(expr)) {
-      const roleCall = callArg(expr, "getByRole");
-      const role = roleCall ? [null, roleCall.value] : null;
-      const regex = expr.match(/name:\s*\/((?:\\.|[^/])+)\/([gimsuy]*)/);
-      const name = expr.match(/name:\s*['"]((?:\\.|[^'"])+)['"]/);
-      const exact = /exact:\s*true/.test(expr);
-      const options = roleOptions(expr);
-      if (!role) return 0;
-      if (regex) {
-        const re = buildRegex(regex[1], regex[2]);
-        if (!re) return 0;
-        return allElements(root).filter((el) =>
-          implicitRole(el) === role[1] &&
-          (options.includeHidden || roleEligible(el)) &&
-          (!options.level || role[1] !== "heading" || roleLevel(el) === options.level) &&
-          roleStateMatches(el, options) &&
-          testRegex(re, U.normalizeText(accessibleName(el)))).length;
-      }
-      return countRole(role[1], name ? U.unescapeString(name[1]) : "", exact, root, options);
-    }
-    if (/getByLabel\(/.test(expr)) {
-      const regex = expr.match(/getByLabel\(\s*\/((?:\\.|[^/])+)\/([gimsuy]*)/);
-      if (regex) {
-        const re = buildRegex(regex[1], regex[2]);
-        return re ? countLabelRegex(re, root) : 0;
-      }
-      const m = callArg(expr, "getByLabel");
-      return m ? countLabel(m.value, /exact:\s*true/.test(expr), root) : 0;
-    }
-    if (/getByText\(/.test(expr)) {
-      const regex = expr.match(/getByText\(\s*\/((?:\\.|[^/])+)\/([gimsuy]*)/);
-      if (regex) {
-        const re = buildRegex(regex[1], regex[2]);
-        return re ? allElements(root).filter((el) => matchesTextRegexSmallest(el, re)).length : 0;
-      }
-      const m = callArg(expr, "getByText");
-      return m ? countText(m.value, /exact:\s*true/.test(expr), root) : 0;
-    }
-    if (/getByPlaceholder\(/.test(expr)) {
-      const regex = expr.match(/getByPlaceholder\(\s*\/((?:\\.|[^/])+)\/([gimsuy]*)/);
-      if (regex) {
-        const re = buildRegex(regex[1], regex[2]);
-        return re ? allElements(root).filter((el) => testRegex(re, U.attr(el, "placeholder"))).length : 0;
-      }
-      const m = callArg(expr, "getByPlaceholder");
-      return m ? countAttr("placeholder", m.value, root, /exact:\s*true/.test(expr)) : 0;
-    }
-    if (/getByAltText\(/.test(expr)) {
-      const regex = expr.match(/getByAltText\(\s*\/((?:\\.|[^/])+)\/([gimsuy]*)/);
-      if (regex) {
-        const re = buildRegex(regex[1], regex[2]);
-        return re ? allElements(root).filter((el) => testRegex(re, U.attr(el, "alt"))).length : 0;
-      }
-      const m = callArg(expr, "getByAltText");
-      return m ? countAttr("alt", m.value, root, /exact:\s*true/.test(expr)) : 0;
-    }
-    if (/getByTitle\(/.test(expr)) {
-      const regex = expr.match(/getByTitle\(\s*\/((?:\\.|[^/])+)\/([gimsuy]*)/);
-      if (regex) {
-        const re = buildRegex(regex[1], regex[2]);
-        return re ? allElements(root).filter((el) => testRegex(re, U.attr(el, "title"))).length : 0;
-      }
-      const m = callArg(expr, "getByTitle");
-      return m ? countAttr("title", m.value, root, /exact:\s*true/.test(expr)) : 0;
-    }
-    if (/getByTestId\(/.test(expr)) {
-      const regex = expr.match(/getByTestId\(\s*\/((?:\\.|[^/])+)\/([gimsuy]*)/);
-      if (regex) {
-        const re = buildRegex(regex[1], regex[2]);
-        return re ? allElements(root).filter((el) => testRegex(re, U.attr(el, "data-testid"))).length : 0;
-      }
-      const m = callArg(expr, "getByTestId");
-      if (!m) return 0;
-      return countAttr("data-testid", m.value, root, true);
-    }
-
-    const chainedLocators = [...expr.matchAll(/\.locator\(\s*(['"`])([\s\S]*?)\1\s*\)/g)]
-      .map((match) => U.unescapeString(match[2]));
-    if (chainedLocators.length > 1) {
-      let nodes = U.deepQueryAll(chainedLocators[0], root);
-      for (let i = 1; i < chainedLocators.length; i += 1) {
-        const next = [];
-        for (const node of nodes) {
-          try {
-            const scope = node.shadowRoot || node;
-            next.push(...scope.querySelectorAll(chainedLocators[i]));
-          } catch (_) { /* ignore invalid step */ }
-        }
-        nodes = next;
-      }
-      return nodes.length;
-    }
-    const call = parseLocatorCall(expr);
-    if (!call) return 0;
-    const arg = call.arg;
-    const engine = arg.match(/^(.*?):(has-text|text-is|text)\(\s*(['"])([\s\S]*)\3\s*\)\s*$/);
-    if (engine) {
-      const tag = (engine[1] || "").trim() || "*";
-      const mode = engine[2];
-      const value = U.unescapeString(engine[4]);
-      return allElements(root).filter((el) => {
-        if (tag !== "*" && U.tagOf(el) !== tag) return false;
-        if (mode === "has-text") {
-          return U.normalizeText(el.textContent).toLowerCase().includes(U.normalizeText(value).toLowerCase());
-        }
-        return textMatches(el, value, mode === "text-is");
-      }).length;
-    }
-    const visibility = arg.match(/^(.*?):(visible|hidden)$/);
-    if (visibility) {
-      const base = (visibility[1] || "*").trim() || "*";
-      const wantVisible = visibility[2] === "visible";
-      try { return U.deepQueryAll(base, root).filter((el) => U.isVisible(el) === wantVisible).length; } catch (_) { return 0; }
-    }
-    if (arg.startsWith("css=")) {
-      try { return U.deepQueryAll(arg.slice(4), root).length; } catch (_) { return 0; }
-    }
-    if (arg.startsWith("xpath=")) return DI.xpath.count(arg.slice(6), root);
-    if (arg.startsWith("text=")) {
-      const raw = arg.slice(5);
-      const spec = parseTextFilter(raw);
-      if (!spec) return 0;
-      const quoted = /^(['"])[\s\S]*\1$/.test(raw.trim());
-      return allElements(root).filter((el) => (spec.regex
-        ? matchesTextRegexSmallest(el, spec.regex)
-        : textMatches(el, spec.text, quoted))).length;
-    }
-    if (arg.startsWith("//") || arg.startsWith("(")) return DI.xpath.count(arg, root);
-    try { return U.deepQueryAll(arg, root).length; } catch (_) { return 0; }
+    if (!DI.validate || typeof DI.validate.resolvePlaywright !== "function") return 0;
+    try { return DI.validate.resolvePlaywright(expr, root).length; } catch (_) { return 0; }
   };
 
   const framePrefix = (win = window) => {
@@ -705,7 +567,7 @@
       // Identical frames (same id/title/src) need an nth step to stay unique.
       let suffix = "";
       try {
-        const nodes = U.deepQueryAll(selector, U.rootOf(frame));
+        const nodes = U.deepQueryAll(selector, frame.ownerDocument);
         const index = nodes.indexOf(frame);
         if (nodes.length > 1 && index >= 0) suffix = `.nth(${index})`;
       } catch (_) { /* leave the frame locator unindexed */ }
@@ -713,7 +575,11 @@
     });
   };
 
-  const quote = (value) => `'${String(value).replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\r/g, "\\r").replace(/\n/g, "\\n")}'`;
+  const quote = (value) => {
+    const delimiter = DI.preferences?.quote === "double" ? '"' : "'";
+    const escaped = String(value).replace(/\\/g, "\\\\").replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+    return delimiter + escaped.split(delimiter).join("\\" + delimiter) + delimiter;
+  };
   const cssString = (value) => U.cssAttr(value);
 
   /* A Playwright locator chain that reaches a shadow-DOM target from the
@@ -741,6 +607,7 @@
   const generate = (el) => {
     const out = [];
     const prefix = framePrefix(el.ownerDocument && el.ownerDocument.defaultView ? el.ownerDocument.defaultView : window);
+    if (prefix.length && version() < 17) return [];
     const base = prefix.length ? `page.${prefix.join(".")}` : "page";
     // Playwright locators are page/frame scoped: count across the whole
     // document (including open shadow roots), not just the element's root.
@@ -756,12 +623,14 @@
       return 55;
     };
     const add = (method, code, count, score, type) => {
-      if (!code || count <= 0) return;
+      if (!code || count <= 0 || (version() < 27 && method.startsWith("getBy"))) return;
       const kind = type || method;
       out.push({ type: kind, selector: code, count, score, stability: stabilityFor(kind) });
     };
-    const testId = U.rawAttr(el, "data-testid");
-    if (testId) add("getByTestId", `${base}.getByTestId(${quote(testId)})`, countAttr("data-testid", testId, root, true), 1);
+    const editableValue = testIdAttribute().toLowerCase() === "value" && el.localName === "input" &&
+      !["submit", "reset", "button"].includes(el.type);
+    const testId = editableValue ? "" : U.rawAttr(el, testIdAttribute());
+    if (testId) add("getByTestId", `${base}.getByTestId(${quote(testId)})`, countAttr(testIdAttribute(), testId, root, true), 1);
 
     for (const name of ["data-test-id", "data-test", "data-cy"]) {
       const value = U.rawAttr(el, name);
@@ -783,7 +652,7 @@
         if (level) {
           const options = [`level: ${level}`];
           if (name && name.length <= 80) options.unshift(`name: ${quote(name)}`);
-          add("getByRole-level", `${base}.getByRole('heading', { ${options.join(", ")} })`,
+          add("getByRole-level", `${base}.getByRole(${quote("heading")}, { ${options.join(", ")} })`,
             countRole("heading", name && name.length <= 80 ? name : "", false, root, { level }), 3);
         }
       }
@@ -918,8 +787,8 @@
   };
 
   DI.playwright = {
-    implicitRole, accessibleName, labelledByText, countExpr, countHasText,
-    parseTextFilter, matchesHasText, matchesTextRegexSmallest, buildRegex,
+    implicitRole, accessibleName, labelledByText, countExpr, countHasText, testIdAttribute,
+    parseTextFilter, matchesHasText, matchesTextRegexSmallest, buildRegex, roleNameArgument,
     isAriaHidden, roleEligible, roleLevel, roleOptions, roleStateMatches, shadowLocator, parseLocatorCall, callArg,
     generate, best, framePrefix, toPython, toJava, toCSharp
   };

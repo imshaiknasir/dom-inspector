@@ -8,7 +8,7 @@
   "use strict";
   const DI = (globalThis.DIPanel = globalThis.DIPanel || {});
 
-  const pageAction = (kind, type, rawValue, text, perform) => {
+  const pageAction = function inspectAction(kind, type, rawValue, text, perform, testIdAttribute = "data-testid", token, checkTarget, requestApproval) {
     const result = {
       matched: 0,
       tag: "",
@@ -19,6 +19,26 @@
       url: location.href
     };
 
+    // The final injection may have waited in Chrome's queue. Ask the
+    // initiating panel to recount and recheck focus *after* arriving here.
+    // The reply grants one attempt, never a substitute for local checks.
+    if (perform === true && requestApproval) {
+      const denied = () => ({ ...result, error: "Page, target or active window changed, or the panel is unavailable." });
+      if (window !== window.top || !token) return denied();
+      const record = globalThis[Symbol.for("dom-inspector.pending-action")];
+      if (!record || record.token !== token || record.until <= performance.now()) return denied();
+      let timer;
+      const timeout = new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), record.until - performance.now());
+      });
+      const approval = Promise.resolve().then(() => chrome.runtime.sendMessage({
+        type: "DI_AUTHORIZE_ACTION", token
+      }));
+      return Promise.race([approval, timeout]).then(reply => reply?.approved === true
+        ? inspectAction(kind, type, rawValue, text, true, testIdAttribute, token)
+        : denied(), denied).finally(() => clearTimeout(timer));
+    }
+
     try {
       const value = String(rawValue || "").trim();
       const wanted = type === "auto"
@@ -26,6 +46,19 @@
           : /^\/\/|^\(\/|^\.\/|^\(/.test(value) ? "xpath" : "css")
         : type;
 
+      // One isolated-world slot per document. Concurrent probes supersede
+      // each other safely. Consume before resolving, even on failure.
+      const slot = Symbol.for("dom-inspector.pending-action");
+      const pending = token && perform ? globalThis[slot] : null;
+      if (token && !checkTarget && perform !== "confirm") {
+        clearTimeout(globalThis[slot]?.timer);
+        delete globalThis[slot];
+      }
+      if (token && wanted !== "playwright" && window !== window.top) {
+        // The accessible parent walks this document itself. An inaccessible
+        // parent starts a separate group, counted by the panel.
+        try { if (window.parent.document) return result; } catch (_) { /* separate origin */ }
+      }
       const roots = [];
       const seenDocs = new Set();
       const walk = (root) => {
@@ -50,6 +83,40 @@
       walk(document);
 
       const norm = (input) => String(input == null ? "" : input).replace(/\s+/g, " ").trim();
+      // Restrict regexes to a linear-time subset of JavaScript's backtracking engine.
+        // One quantified atom is allowed; quantified groups, assertions and backreferences are not.
+        const safeRegex = (source, flags = "") => {
+          if (source.length > 256) return false;
+          let inClass = false, repeats = 0, previous = "";
+          for (let i = 0; i < source.length; i++) {
+            const ch = source[i];
+            if (ch === "\\") {
+              const next = source[++i];
+              if (!next || /[1-9k]/.test(next)) return false;
+              previous = "atom"; continue;
+            }
+            if (inClass) { if (ch === "]") { inClass = false; previous = "atom"; } continue; }
+            if (ch === "[") { inClass = true; continue; }
+            if (ch === "(" && source[i + 1] === "?") {
+              if (source[i + 2] !== ":") return false;
+              i += 2; previous = "open"; continue;
+            }
+            if (ch === "*" || ch === "+" || ch === "?" || ch === "{") {
+              if (ch === "{") {
+                const match = source.slice(i).match(/^\{(\d+)(?:,(\d*))?\}/);
+                if (!match) return false;
+                if (Number(match[1]) > 100 || (match[2] && Number(match[2]) > 100)) return false;
+                i += match[0].length - 1;
+              }
+              if (previous !== "atom" || ++repeats > 1) return false;
+              previous = "repeat"; continue;
+            }
+            if (ch === ")") previous = "group";
+            else if (ch === "(" || ch === "|" || ch === "^" || ch === "$") previous = "other";
+            else previous = "atom";
+          }
+          return !inClass && (!repeats || (source.startsWith("^") && !source.includes("|") && !flags.includes("m")));
+        };
       const regexTest = (regex, text) => {
         regex.lastIndex = 0;
         return regex.test(String(text));
@@ -79,6 +146,11 @@
           if (child.nodeType !== 1 || ignoredText.includes(tagOf(child))) continue;
           if (isNameHidden(child)) continue;
           const tag = tagOf(child);
+          if (tag === "svg") {
+            const title = child.querySelector("title");
+            out += " " + (attr(child, "aria-label") || (title && title.textContent) || "");
+            continue;
+          }
           if (tag === "img") { out += " " + attr(child, "alt"); continue; }
           if (tag === "input") {
             const inputType = (attr(child, "type") || "text").toLowerCase();
@@ -176,6 +248,8 @@
         if (tag === "footer") return bodyScoped(node) ? "contentinfo" : null;
         if (tag === "th") return (attr(node, "scope") || "").toLowerCase() === "row" ? "rowheader" : "columnheader";
         const map = {
+          details: "group", menu: "list", dt: "term", dd: "definition",
+          output: "status", meter: "meter", search: "search",
           aside: "complementary",
           caption: "caption",
           dialog: "dialog",
@@ -237,6 +311,11 @@
           if (["submit", "button", "reset"].includes(inputType)) {
             return attr(node, "value") || (inputType === "submit" ? "Submit" : "");
           }
+        }
+        const namedChild = { fieldset: "legend", table: "caption", figure: "figcaption" }[tag];
+        if (namedChild) {
+          const child = Array.from(node.children).find((item) => tagOf(item) === namedChild);
+          if (child && norm(child.textContent)) return norm(child.textContent);
         }
         const role = implicitRole(node);
         if (NAME_FROM_CONTENT.includes(role) ||
@@ -311,7 +390,7 @@
                 i += 1;
               }
               let regex = null;
-              try { regex = new RegExp(pattern, flags); } catch (_) { regex = null; }
+              try { regex = safeRegex(pattern, flags) ? new RegExp(pattern, flags) : null; } catch (_) { regex = null; }
               return { value: pattern, end: i, regex, invalid: !regex };
             }
             pattern += ch;
@@ -370,7 +449,32 @@
             }
           } catch (_) { /* invalid xpath */ }
         }
+      } else if (globalThis.DI && globalThis.DI.validate && typeof globalThis.DI.validate.resolvePlaywright === "function") {
+        // Content scripts and executeScript share Chrome's isolated world. Use
+        // the same resolver as the tester; propagate errors rather than falling
+        // back to a different interpretation of a locator.
+        try {
+          matches = globalThis.DI.validate.resolvePlaywright(value, document);
+          if (!Array.isArray(matches)) throw new Error("Invalid locator resolution result");
+        } catch (error) {
+          result.error = error && error.message ? error.message : String(error);
+          return result;
+        }
       } else {
+        if (token) {
+          result.error = "Playwright actions require the content-script resolver. Reload the page.";
+          return result;
+        }
+        // The legacy resolver scans for method names in the raw expression.
+        // Do not let method-like text inside a literal change the target.
+        const literal = /(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
+        let quoted;
+        while ((quoted = literal.exec(value))) {
+          if (/(?:getBy(?:Role|Text|Label|Placeholder|AltText|Title|TestId)|(?:frameLocator|locator|filter|first|last|nth))\s*\(/.test(quoted[2])) {
+            result.error = "This locator requires the content-script resolver";
+            return result;
+          }
+        }
         let expression = value.replace(/^page\./, "");
         expression = expression.replace(
           /^(?:frameLocator\((?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\)\.)+/,
@@ -408,7 +512,7 @@
             /\.filter\(\{\s*hasText:\s*(?:(['"])((?:\\.|(?!\1).)*)\1|\/((?:\\.|[^/\\])*)\/([a-z]*))\s*\}\s*\)\s*$/
           ))) {
             if (modifier[3] !== undefined) {
-              try { filterPattern = new RegExp(modifier[3], modifier[4] || ""); } catch (_) { filterPattern = false; }
+              try { filterPattern = safeRegex(modifier[3], modifier[4] || "") ? new RegExp(modifier[3], modifier[4] || "") : false; } catch (_) { filterPattern = false; }
             } else {
               filterText = unescapeValue(modifier[2]);
             }
@@ -438,7 +542,7 @@
           const nameString = rest.match(/name:\s*(['"])((?:\\.|(?!\1).)*)\1/);
           const nameRegex = rest.match(/name:\s*\/((?:\\.|[^/\\])*)\/([a-z]*)/);
           if (nameRegex) {
-            try { namePattern = new RegExp(nameRegex[1], nameRegex[2] || ""); } catch (_) { namePattern = null; invalidPattern = true; }
+            try { namePattern = safeRegex(nameRegex[1], nameRegex[2] || "") ? new RegExp(nameRegex[1], nameRegex[2] || "") : null; if (!namePattern) invalidPattern = true; } catch (_) { namePattern = null; invalidPattern = true; }
           } else if (nameString) {
             nameValue = unescapeValue(nameString[2]);
           } else if (/name\s*:/.test(rest)) {
@@ -451,6 +555,25 @@
           } else if (method === "Role") {
             for (const node of all) {
               if (implicitRole(node) !== firstText) continue;
+              if (!/includeHidden:\s*true/.test(rest)) {
+                let ancestor = node;
+                let hidden = false;
+                while (ancestor && ancestor.nodeType === 1) {
+                  if (isNameHidden(ancestor)) { hidden = true; break; }
+                  ancestor = ancestor.parentElement || (ancestor.getRootNode().host || null);
+                }
+                if (hidden) continue;
+              }
+              const state = (key) => {
+                const option = rest.match(new RegExp("\\b" + key + ":\\s*(true|false)"));
+                return option ? option[1] === "true" : null;
+              };
+              const checked = state("checked");
+              const disabled = state("disabled");
+              if (checked !== null && (attr(node, "aria-checked") ? attr(node, "aria-checked") === "true" : !!node.checked) !== checked) continue;
+              if (disabled !== null && (!!node.matches(":disabled") || !!node.closest('[aria-disabled="true"]')) !== disabled) continue;
+              const level = rest.match(/level:\s*(\d+)/);
+              if (level && Number(attr(node, "aria-level") || (tagOf(node).match(/^h([1-6])$/) || [])[1]) !== Number(level[1])) continue;
               if (namePattern) {
                 if (!regexTest(namePattern, norm(accessibleName(node)))) continue;
               } else if (nameValue) {
@@ -504,7 +627,7 @@
             matches = all.filter((node) => firstMatch(attr(node, "title")));
           } else if (method === "TestId") {
             matches = all.filter((node) => {
-              const actual = attr(node, "data-testid");
+              const actual = attr(node, testIdAttribute);
               return firstPattern ? regexTest(firstPattern, actual) : actual === firstText;
             });
           }
@@ -512,9 +635,13 @@
           const selectors = [];
           let rest = expression;
           let match;
-          const pattern = /^locator\(\s*(['"`])((?:\\.|(?!\1).)*)\1\s*\)/;
+          const pattern = /^locator\(\s*(['"`])((?:\\.|(?!\1).)*)\1(?:\s*,\s*\{\s*hasText:\s*(?:(['"])((?:\\.|(?!\3).)*)\3|\/((?:\\.|[^/\\])*)\/([a-z]*))\s*\})?\s*\)/;
           while ((match = rest.match(pattern))) {
             selectors.push(match[2].replace(/\\(['"`\\])/g, "$1"));
+            if (match[3]) filterText = unescapeValue(match[4]);
+            else if (match[5] !== undefined) {
+              try { filterPattern = safeRegex(match[5], match[6] || "") ? new RegExp(match[5], match[6] || "") : false; } catch (_) { filterPattern = false; }
+            }
             rest = rest.slice(match[0].length).replace(/^\./, "");
           }
           if (selectors.length) {
@@ -605,19 +732,69 @@
         (tagOf(target) === "input" && !["checkbox", "radio", "range", "color", "file", "image", "submit", "button", "reset", "hidden"].includes(inputType)) ||
         !!target.isContentEditable);
 
-      if (!perform) return result;
+      if (checkTarget) return matches.length === 1 && target === checkTarget;
+      // Separate origins count towards ambiguity but cannot verify their
+      // embedding chain. Never bind or act from a child frame group.
+      if (token && window !== window.top) {
+        result.unverifiedFrame = true;
+        return result;
+      }
+      if (!perform) {
+        if (token && matches.length === 1) {
+          const record = {
+            token, kind, wanted, value, testIdAttribute, target,
+            owner: target.ownerDocument, url: location.href,
+            ownerUrl: target.ownerDocument.URL, until: performance.now() + 10000
+          };
+          globalThis[slot] = record;
+          record.timer = setTimeout(() => {
+            if (globalThis[slot] === record) delete globalThis[slot];
+          }, 10000);
+        }
+        return result;
+      }
+      if (matches.length !== 1) {
+        result.error = `Locator matched ${matches.length} elements. Refine it to one before performing an action.`;
+        return result;
+      }
+      const unchanged = () => token && target.isConnected && (
+        pending && pending.token === token && pending.kind === kind &&
+        pending.wanted === wanted && pending.value === value && pending.testIdAttribute === testIdAttribute &&
+        pending.target === target && pending.owner === target.ownerDocument &&
+        pending.url === location.href && pending.ownerUrl === target.ownerDocument.URL &&
+        performance.now() <= pending.until && document.visibilityState === "visible"
+      );
+      const changed = () => {
+        result.error = "Target or page changed. Check the locator and retry.";
+        return result;
+      };
+      if (!unchanged()) return changed();
 
-      if (!isVisible(target)) {
+      if (perform === "confirm") return result;
+      const visibleInFrames = () => {
+        let node = target;
+        while (node) {
+          if (!isVisible(node)) return false;
+          if (node.ownerDocument === document) return window === window.top;
+          node = node.ownerDocument.defaultView?.frameElement;
+        }
+        return false;
+      };
+      if (!visibleInFrames()) {
         result.error = "Element is not visible";
         return result;
       }
 
       try { target.scrollIntoView({ block: "center", inline: "nearest" }); } catch (_) { /* ignore */ }
 
+      const stillUnique = () => unchanged() && visibleInFrames() &&
+        inspectAction(kind, type, value, "", false, testIdAttribute, token, target) === true;
+      if (!stillUnique()) return changed();
       if (kind === "click") {
         if (target.disabled || attr(target, "aria-disabled") === "true") {
           result.error = "Element is disabled";
         } else {
+          result.partial = true;
           target.click();
           result.performed = true;
         }
@@ -627,6 +804,12 @@
           return result;
         }
         for (const name of ["mouseover", "mouseenter", "mousemove"]) {
+          if (name !== "mouseover" && !stillUnique()) {
+            result.partial = true;
+            result.error = "Hover interrupted after dispatch. Check the page before retrying.";
+            return result;
+          }
+          result.partial = true;
           target.dispatchEvent(new MouseEvent(name, {
             bubbles: name !== "mouseenter", cancelable: true, view: window
           }));
@@ -638,7 +821,17 @@
         } else if (!result.typable) {
           result.error = "Element is not a text field";
         } else {
+          const fieldReady = () => stillUnique() && !target.disabled && !target.readOnly &&
+            attr(target, "aria-disabled") !== "true" && (tagOf(target) === "input"
+              ? target.type === inputType : tagOf(target) === "textarea" || target.isContentEditable);
+          result.partial = true;
           target.focus();
+          // Focus handlers can synchronously replace or disable the field,
+          // or introduce another match before the value is written.
+          if (!fieldReady()) {
+            result.error = "Field changed after focus. No text was entered.";
+            return result;
+          }
           try {
             if (tagOf(target) === "input" || tagOf(target) === "textarea") {
               const proto = tagOf(target) === "input"
@@ -651,6 +844,12 @@
               target.textContent = String(text || "");
             }
             for (const name of ["input", "change", "keyup"]) {
+              // The setter and each handler may change the target. Stop
+              // before the next event without rolling back page changes.
+              if (!fieldReady()) {
+                result.error = "Typing interrupted. The value may have changed and some events may have fired. Check before retrying.";
+                return result;
+              }
               target.dispatchEvent(new Event(name, { bubbles: true }));
             }
             result.performed = true;
@@ -660,6 +859,7 @@
         }
       }
 
+      if (result.performed) result.partial = false;
       try {
         const previous = target.style.outline;
         target.style.outline = "2px solid #ff6a2b";

@@ -1,0 +1,34 @@
+*{box-sizing:border-box}
+:root{font:16px/1.5 system-ui,sans-serif;color:#162d39;background:#eff3f5;accent-color:#006e65}
+body{margin:0}
+.wrap{width:min(1140px,93%);margin:auto}
+header{background:#102d3a;color:white;padding:42px 0 32px}
+header p{max-width:65ch;color:#d7e9ee}
+.eyebrow,legend,summary{font-weight:700}
+.eyebrow{font: bold 13px monospace;letter-spacing:1.5px;color:#68dfc6;text-transform:uppercase}
+h1{font-size:clamp(2rem,6vw,4.25rem);letter-spacing:-.05em;line-height:1.06;margin:.3em 0}
+h2,h3{margin-top:0;line-height:1.25}
+nav,.row{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+nav a{color:white;text-decoration:none;background:#214958;border-radius:6px;padding:9px 14px}
+nav a:hover,button:hover{background:#00675f;color:white}
+section,aside{background:white;border:1px solid #d2dde1;border-radius:14px;padding:clamp(14px,3vw,32px);margin:22px 0;scroll-margin-top:1rem}
+aside{border-top:4px solid #00ab91}
+aside .row{justify-content:space-between}
+aside p,section p{color:#486072}
+summary{cursor:pointer;color:#00675f}
+fieldset,.card{min-width:0;border:1px solid #cedce1;border-radius:8px;padding:16px;margin:12px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px}
+#native .grid{grid-template-columns:minmax(100px,1fr) minmax(120px,2fr);align-items:center}
+button,input,select,textarea{font:inherit;min-width:0;max-width:100%;padding:7px;border-radius:5px;border:1px solid #91a6b3}
+button,input:is([type=button],[type=submit],[type=reset]){background:#154c69;border-color:transparent;color:white;padding:7px 12px;cursor:pointer}
+:disabled{cursor:not-allowed;opacity:.65}
+:focus-visible{outline:3px solid #e28536;outline-offset:2px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere}
+iframe,audio,canvas{max-width:100%}
+#tables{overflow:auto}
+table{width:100%;border-collapse:collapse}
+td,th{text-align:left;padding:10px;border-bottom:1px solid #cedce1}
+[hidden]{display:none!important}
+@media(max-width:570px){#native .grid{grid-template-columns:1fr}.card,fieldset{padding:10px}}
+/* The shadow-hosted frame has an intrinsic width; keep it reachable on small screens. */
+#boundaries-frame-host{max-width:100%;overflow:auto}

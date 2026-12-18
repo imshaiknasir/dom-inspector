@@ -2,7 +2,7 @@
 
 /* Cross-checks the local Playwright counting engine (and the panel action
    runner) against the real Playwright locator engine for ARIA semantics.
-   Cases that still diverge are marked todo and tracked in ../../BLOCKERS.md. */
+   These checks exercise both generated locator counts and panel actions. */
 
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -23,6 +23,7 @@ const FIXTURE = `<!doctype html>
     <form id="f1"><input id="q1" name="q"></form>
     <form id="f2" aria-label="Search form"><input id="q2" name="r"></form>
     <button id="btn">Save</button>
+    <button class="rowbtn">Edit Alice</button><button class="rowbtn">Edit Bob</button><button class="rowbtn">Delete</button>
     <a id="link" href="/docs">Docs</a>
     <a id="nolink">No href</a>
     <input id="check" type="checkbox">
@@ -229,7 +230,7 @@ test('playwright: role counts exclude hidden and aria-hidden nodes', async () =>
   }
 });
 
-test('panel actions: role matching excludes hidden and aria-hidden nodes', { todo: 'panel-actions still counts hidden nodes' }, async () => {
+test('panel actions: role matching excludes hidden and aria-hidden nodes', async () => {
   const hiddenPage = await openHiddenFixture();
   try {
     const panel = await hiddenPage.evaluate(() =>
@@ -279,7 +280,7 @@ test('playwright: accessible names prefer title and read icon children', async (
   }
 });
 
-test('panel actions: icon and caption accessible names resolve', { todo: 'panel-actions ignores icon, legend, caption and figcaption names' }, async () => {
+test('panel actions: icon and caption accessible names resolve', async () => {
   const namesPage = await browser.newPage();
   try {
     await namesPage.setContent(`<!doctype html><html><body>
@@ -354,7 +355,7 @@ test('playwright: role state options filter the match set', async () => {
   }
 });
 
-test('panel actions: role state options filter the match set', { todo: 'panel-actions ignores checked/disabled/includeHidden/level options' }, async () => {
+test('panel actions: role state options filter the match set', async () => {
   const statesPage = await openStatesFixture();
   try {
     const real = await statesRealCounts(statesPage);
@@ -368,7 +369,7 @@ test('panel actions: role state options filter the match set', { todo: 'panel-ac
   }
 });
 
-test('panel actions: locator hasText options narrow matches', { todo: 'panel-actions ignores locator(selector, { hasText })' }, async () => {
+test('panel actions: locator hasText options narrow matches', async () => {
   const out = await page.evaluate(() => ({
     text: DIPanel.pageAction('click', 'playwright', "page.locator('.rowbtn', { hasText: 'Edit' })", '', false).matched,
     regex: DIPanel.pageAction('click', 'playwright', "page.locator('.rowbtn', { hasText: /Edit/ })", '', false).matched
@@ -411,7 +412,7 @@ test('playwright: extended implicit roles agree with Playwright', async () => {
   }
 });
 
-test('panel actions: extended implicit roles resolve', { todo: 'panel-actions lacks details/menu/dt/dd/output/meter/search roles' }, async () => {
+test('panel actions: extended implicit roles resolve', async () => {
   const local = await browser.newPage();
   try {
     await local.setContent(`<!doctype html><html><body>

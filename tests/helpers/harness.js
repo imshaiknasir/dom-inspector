@@ -35,10 +35,15 @@ const CHROME_CANDIDATES = [
  * DI_CHROME_PATH or a system Chrome when the browser download is unavailable.
  */
 const launchBrowser = async (options = {}) => {
+  // Custom Chromium flags or ignored defaults could disable the sandbox.
+  if (options.args !== undefined || options.ignoreDefaultArgs !== undefined) {
+    throw new Error('Custom browser arguments and ignored defaults are not supported');
+  }
   const base = {
     headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage'],
-    ...options
+    ...options,
+    args: ['--disable-dev-shm-usage'],
+    chromiumSandbox: true
   };
   const candidates = [];
   if (base.executablePath) {

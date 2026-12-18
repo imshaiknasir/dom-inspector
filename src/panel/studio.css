@@ -1,0 +1,15 @@
+.studio { display: grid; gap: 8px; }
+.studio label { display: grid; gap: 4px; }
+.studio input, .studio select, .studio textarea { width: 100%; box-sizing: border-box; }
+.studio textarea { font-family: monospace; resize: vertical; }
+.studio ol { margin: 0; padding-left: 24px; overflow-wrap: anywhere; }
+.studio li { margin: 4px 0; }
+.studio, .studio label, .studio li { min-width: 0; }
+.studio input, .studio select, .studio textarea { min-width: 0; max-width: 100%; }
+.studio button { max-width: 100%; }
+.pom-scroll { max-height: 18rem; overflow: auto; min-width: 0; }
+.pom-scroll table { width: 100%; text-align: left; border-spacing: 4px; }
+.pom-scroll td { overflow-wrap: anywhere; vertical-align: top; }
+.pom-scroll td:nth-child(2) { font-family: monospace; }
+.check.frame-scope { white-space: normal; }
+.check.frame-scope input { flex: none; }

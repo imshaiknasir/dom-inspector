@@ -106,15 +106,6 @@ button:disabled { cursor: default; opacity: 0.55; }
   flex: none;
   width: 32px;
   height: 32px;
-  display: grid;
-  place-items: center;
-  border-radius: 10px;
-  font-size: 12px;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  color: #fff;
-  background: linear-gradient(145deg, var(--accent-hi), var(--accent));
-  box-shadow: 0 6px 16px var(--accent-soft);
 }
 
 .di-brand-text { min-width: 0; }
@@ -150,7 +141,7 @@ button:disabled { cursor: default; opacity: 0.55; }
 .btn:hover { border-color: var(--muted-2); }
 .btn:active { transform: translateY(1px); }
 .btn.primary {
-  background: linear-gradient(160deg, var(--accent-hi), var(--accent));
+  background: linear-gradient(160deg, #bf4514, #a5310a);
   border-color: transparent;
   color: #fff;
   box-shadow: 0 6px 18px var(--accent-soft);
@@ -221,6 +212,7 @@ select { cursor: pointer; }
   overflow: hidden;
 }
 
+.tool-card .section-head,
 .info-card .section-head,
 .loc-card .section-head,
 #di-tester-card .section-head,
@@ -275,11 +267,13 @@ select { cursor: pointer; }
   transition: transform 140ms ease;
   margin-right: 1px;
 }
+.tool-card.collapsed .chev,
 .loc-card.collapsed .chev,
 .info-card.collapsed .chev,
 #di-tester-card.collapsed .chev,
 #di-heal-card.collapsed .chev,
 #di-saved-card.collapsed .chev { transform: rotate(-45deg); }
+.tool-card.collapsed .section-body,
 .loc-card.collapsed .section-body,
 .info-card.collapsed .section-body,
 #di-tester-card.collapsed .section-body,
@@ -431,6 +425,7 @@ select { cursor: pointer; }
   transition: border-color 120ms ease, background 120ms ease;
 }
 .loc-row:hover { border-color: var(--line-2); background: color-mix(in srgb, var(--card-2) 82%, var(--card-3)); }
+.loc-row.is-recommended { border-left: 3px solid var(--accent); padding-left: 7px; }
 .loc-row.is-best { border-left: 3px solid var(--accent); padding-left: 7px; }
 .loc-row.is-saved { border-color: color-mix(in srgb, var(--accent) 38%, var(--line)); }
 
@@ -453,11 +448,11 @@ select { cursor: pointer; }
 .pill.count-many { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); background: var(--warn-soft); }
 .pill.count-unknown { color: var(--muted); }
 
-.loc-actions { flex: none; display: flex; gap: 3px; flex-wrap: wrap; justify-content: flex-end; max-width: 116px; }
+.loc-actions { flex: none; display: flex; gap: 3px; flex-wrap: wrap; justify-content: flex-end; max-width: 137px; }
 
 .icon-btn {
-  width: 26px;
-  height: 26px;
+  width: 32px;
+  height: 32px;
   display: grid;
   place-items: center;
   border: 1px solid transparent;
@@ -467,10 +462,14 @@ select { cursor: pointer; }
   padding: 0;
   transition: color 110ms ease, background 110ms ease, border-color 110ms ease;
 }
+.loc-row.is-recommended { flex-wrap: wrap; }
+.loc-row.is-recommended .loc-main { flex-basis: 100%; }
+.loc-row.is-recommended .loc-actions { max-width: none; width: 100%; justify-content: flex-start; }
+.icon-btn.loc-action-text { width: auto; display: inline-flex; gap: 5px; padding: 0 8px; border-color: var(--line); color: var(--text); }
 .icon-btn:hover { color: var(--text); background: var(--card-3); border-color: var(--line-2); }
 .icon-btn.is-saved { color: var(--accent); background: var(--accent-soft); }
 .icon-btn.success { color: var(--ok); background: var(--ok-soft); }
-.icon-btn svg { width: 14px; height: 14px; display: block; }
+.icon-btn svg { width: 16px; height: 16px; display: block; }
 
 .rows-empty {
   color: var(--muted);
@@ -527,7 +526,7 @@ select { cursor: pointer; }
   gap: 5px;
 }
 .heal-row.status-ok { border-left: 3px solid var(--ok); }
-.heal-row.status-many { border-left: 3px solid var(--warn); }
+.heal-row.status-many, .heal-row.status-suggestion { border-left: 3px solid var(--warn); }
 .heal-row.status-broken, .heal-row.status-fix-failed { border-left: 3px solid var(--bad); }
 .heal-row.status-fixed { border-left: 3px solid var(--accent); }
 .heal-head { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
@@ -698,3 +697,63 @@ select { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   * { transition-duration: 0.01ms !important; }
 }
+
+/* Tools share the same layout in the narrow sidebar and the full panel. */
+.di-main { grid-template-columns: minmax(0, 1fr); }
+.di-main > *, .di-brand, .di-brand-text { min-width: 0; }
+.prefs summary, .insight summary { cursor: pointer; font-weight: 600; padding: 10px 12px; }
+.insight { margin: 0 0 10px; }
+.insight summary { padding-inline: 0; }
+.boundary { color: var(--warn); overflow-wrap: anywhere; }
+.tool-card .section-body > div:not(.rows) { display: flex; gap: 6px; flex-wrap: wrap; }
+.studio .check { white-space: normal; }
+.studio .check input { flex: none; }
+#di-pom-count { color: var(--muted); }
+#di-xpath-results, .studio { overflow-wrap: anywhere; }
+.studio .check { display: flex; }
+.studio .check input { width: auto; }
+.insight textarea { display: block; width: 100%; margin-block: 8px; }
+.studio input:not([type=checkbox]), .studio select, .card textarea {
+  padding: 8px; font: 12px/1.5 var(--mono); border-radius: 6px;
+  background: var(--card-2); color: var(--text); border: 1px solid var(--line-2);
+}
+.di-main > :focus { scroll-margin-top: 230px; }
+@media (max-width: 400px) {
+  .di-top { position: static; }
+  .di-header, .section-head, .di-actions { flex-wrap: wrap; }
+  .di-main > :focus { scroll-margin-top: 8px; }
+}
+
+.locator-editor { flex: 1 1 160px; min-width: 0; }
+.locator-editor #di-input { width: 100%; min-width: 0; }
+#di-suggestions {
+  margin-top: 4px; max-height: 178px; overflow: auto; overscroll-behavior: contain;
+  background: var(--card-2); border: 1px solid var(--line-2); border-radius: 6px;
+}
+#di-suggestions [role=option] {
+  font: 12px/1.5 var(--mono); padding: 6px 8px; cursor: pointer; overflow-wrap: anywhere;
+}
+#di-suggestions [role=option]:hover, #di-suggestions [aria-selected=true] {
+  background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent);
+}
+@media (max-width: 520px) { .locator-editor { flex-basis: 100%; } }
+
+/* Keep controls and keyboard focus usable in compact or zoomed panels. */
+:is(button, input, select, textarea, summary):focus:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.di-toolbar .check { white-space: normal; }
+.di-toolbar .check input { flex: none; }
+.section-head h2 { white-space: normal; overflow-wrap: anywhere; }
+.section-head > *, .pw-controls, .saved-tools { min-width: 0; }
+.card textarea { max-width: 100%; }
+@media (max-height: 600px) {
+  .di-top { position: static; }
+  .di-main > :focus { scroll-margin-top: 8px; }
+}
+
+/* Allow the tester's frame scope description to fit the narrow sidebar. */
+.frame-scope { white-space: normal; }
+.frame-scope input { flex: none; }
+.loc-actions select { max-width: 100%; }

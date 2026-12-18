@@ -1,3 +1,21 @@
 node_modules/
 test-results/
 playwright-report/
+
+dist/
+
+# Local secrets and disposable browser profiles
+.env
+.env.*
+!.env.example
+browser-profile*/
+chrome-profile*/
+chromium-profile*/
+playwright-profile*/
+.browser-profile*/
+.chrome-profile*/
+.chromium-profile*/
+.playwright-profile*/
+brave-profile*/
+user-data-dir/
+playwright/.auth/

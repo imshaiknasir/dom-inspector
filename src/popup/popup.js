@@ -4,7 +4,6 @@
 
   const $ = (id) => document.getElementById(id);
   const api = typeof chrome !== "undefined" ? chrome : null;
-  const LAST_KEY = "di:lastPick";
   const SAVED_KEY = "di:panel:saved";
   const HISTORY_KEY = "di:panel:history";
   const FOCUS_KEY = "di:panel:focus";
@@ -91,38 +90,44 @@
     return tabs[0];
   };
 
-  const openPanel = async (tab) => {
+  const openPanel = async (tab, target) => {
     if (!api) throw new Error("Extension API unavailable");
     if (api.sidePanel && typeof api.sidePanel.open === "function" && tab.windowId != null) {
       try {
+        // Keep open in the activation path. A failed open must not leave a
+        // pending request or remove one belonging to a different invocation.
         await api.sidePanel.open({ windowId: tab.windowId });
+        if (target) await setPanelFocus(tab, target);
         return;
       } catch (_) { /* fall back to a tab */ }
     }
     if (api.tabs && api.tabs.create && api.runtime && api.runtime.getURL) {
+      // A standalone extension tab does not have the original action target.
       await api.tabs.create({ url: api.runtime.getURL("src/panel/panel.html") });
       return;
     }
     throw new Error("Side panel is unavailable");
   };
 
-  const setPanelFocus = async (target, extra) => {
-    if (!api || !api.storage || !api.storage.local) return;
+  const setPanelFocus = async (tab, target) => {
+    const session = api && api.storage && api.storage.session;
+    if (!session) return;
     try {
-      await api.storage.local.set({ [FOCUS_KEY]: Object.assign({ target, at: Date.now() }, extra || {}) });
-    } catch (_) { /* ignore */ }
+      const key = `${FOCUS_KEY}:${tab.id}`;
+      const at = Date.now();
+      await navigator.locks.request(key, async () => {
+        const current = await activeTab();
+        if (current.id !== tab.id || current.url !== tab.url) return;
+        await session.set({ [key]: { target, at } });
+      });
+    } catch (_) { /* focus is optional */ }
   };
 
   const getLastPayload = async () => {
-    if (api && api.storage && api.storage.session) {
-      try {
-        const data = await api.storage.session.get(LAST_KEY);
-        if (data && data[LAST_KEY]) return data[LAST_KEY];
-      } catch (_) { /* fall through */ }
-    }
     if (api && api.runtime && api.runtime.sendMessage) {
       try {
-        const response = await api.runtime.sendMessage({ type: "DI_GET_LAST" });
+        const tab = await activeTab();
+        const response = await api.runtime.sendMessage({ type: "DI_GET_LAST", tabId: tab.id });
         if (response && response.payload) return response.payload;
       } catch (_) { /* ignore */ }
     }
@@ -130,12 +135,12 @@
   };
 
   const getHistory = async () => {
-    if (!api || !api.storage || !api.storage.local) return [];
+    if (!api || !api.storage || !api.storage.session) return [];
     try {
-      const data = await api.storage.local.get(HISTORY_KEY);
+      const data = await api.storage.session.get(HISTORY_KEY);
       const history = data && data[HISTORY_KEY];
       return Array.isArray(history)
-        ? history.filter((entry) => entry && entry.at && (entry.css || entry.xpath || entry.playwright))
+        ? history.filter((entry) => entry && entry.at && entry.value && ["css", "xpath", "playwright"].includes(entry.type))
         : [];
     } catch (_) {
       return [];
@@ -151,21 +156,6 @@
     } catch (_) {
       return [];
     }
-  };
-
-  const bestLocator = () => {
-    const payload = state.payload;
-    if (!payload) return null;
-    const css = payload.css && payload.css.best;
-    const xpath = payload.xpath && payload.xpath.best;
-    const playwrights = listOf(payload.playwright);
-    const playwright = playwrights.find((item) => item.count === 1) || playwrights[0];
-    if (css && css.count === 1) return { value: css.selector, type: "css" };
-    if (xpath && xpath.count === 1) return { value: xpath.xpath, type: "xpath" };
-    if (playwright) return { value: playwright.selector, type: "playwright" };
-    if (css) return { value: css.selector, type: "css" };
-    if (xpath) return { value: xpath.xpath, type: "xpath" };
-    return null;
   };
 
   const lastLocators = () => {
@@ -193,6 +183,7 @@
 
     const element = payload.element || {};
     const bits = [element.tag || "element"];
+    if (payload.insights?.closed) bits.unshift("Closed shadow root · host only ·");
     if (element.id) bits.push("#" + element.id);
     if (element.role) bits.push("· " + element.role);
     if (element.accessibleName) bits.push("· " + element.accessibleName);
@@ -210,27 +201,14 @@
     }
   };
 
-  const lastKey = () => {
-    const payload = state.payload;
-    if (!payload) return "";
-    const css = payload.css && payload.css.best ? payload.css.best.selector : "";
-    const xpath = payload.xpath && payload.xpath.best ? payload.xpath.best.xpath : "";
-    const playwrights = listOf(payload.playwright);
-    const playwright = playwrights.find((item) => item.count === 1) || playwrights[0];
-    return (payload.url || "") + "\n" + css + "\n" + xpath + "\n" + (playwright ? playwright.selector : "");
-  };
-
   const renderHistory = () => {
     const card = $("pop-history-card");
     const rowsBox = $("pop-history-rows");
-    const current = lastKey();
+    const current = DIPickSummary.recent(state.payload);
     const all = state.history
       .slice()
       .sort((a, b) => (b.at || 0) - (a.at || 0))
-      .filter((entry) => {
-        const key = (entry.url || "") + "\n" + (entry.css || "") + "\n" + (entry.xpath || "") + "\n" + (entry.playwright || "");
-        return key !== current;
-      });
+      .filter(entry => !current || entry.type !== current.type || entry.value !== current.value);
     const entries = state.historyExpanded ? all : all.slice(0, 4);
     card.hidden = all.length === 0;
     rowsBox.textContent = "";
@@ -242,21 +220,15 @@
     for (const entry of entries) {
       const row = el("div", "loc-row");
       const main = el("div", "loc-main");
-      const element = entry.element || {};
-      const bits = [element.tag || "element"];
-      if (element.id) bits.push("#" + element.id);
-      if (element.accessibleName) bits.push("· " + element.accessibleName);
-      main.appendChild(el("span", "loc-label", bits.join(" ")));
-      const value = entry.css || entry.xpath || entry.playwright;
-      const type = entry.css ? "CSS" : entry.xpath ? "XPath" : "Playwright";
+      const value = entry.value;
+      const type = entry.type === "css" ? "CSS" : entry.type === "xpath" ? "XPath" : "Playwright";
       const code = el("code", "loc-value", value);
       code.title = value;
       main.appendChild(code);
-      const count = entry.css ? entry.cssCount : entry.xpath ? entry.xpathCount : entry.playwrightCount;
+      const count = entry.count;
       const meta = [type, typeof count === "number" ? `${count} match${count === 1 ? "" : "es"}` : ""]
         .filter(Boolean).join(" · ");
       main.appendChild(el("span", "loc-label", meta));
-      if (entry.url) main.appendChild(el("span", "loc-url", entry.url));
       row.appendChild(main);
       row.appendChild(copyButton("Copy", value));
       rowsBox.appendChild(row);
@@ -320,7 +292,7 @@
       await openPanel(tab);
       if (api && api.tabs && api.tabs.sendMessage) {
         try {
-          await api.tabs.sendMessage(tab.id, { type: "DI_START" });
+          await api.tabs.sendMessage(tab.id, { type: "DI_START", sessionId: `${Date.now()}-${Math.random()}` });
         } catch (error) {
           setStatus(friendly(error), "bad");
           state.busy = false;
@@ -346,12 +318,11 @@
   };
 
   const openTester = async () => {
-    const best = bestLocator();
+    const best = DIPickSummary.best(state.payload);
     if (!best) return setStatus("Pick an element first", "bad");
     try {
       const tab = await activeTab();
-      await setPanelFocus("tester", best);
-      await openPanel(tab);
+      await openPanel(tab, "tester");
       window.close();
     } catch (error) {
       setStatus(friendly(error), "bad");
@@ -361,8 +332,7 @@
   const openHealing = async () => {
     try {
       const tab = await activeTab();
-      await setPanelFocus("heal");
-      await openPanel(tab);
+      await openPanel(tab, "heal");
       window.close();
     } catch (error) {
       setStatus(friendly(error), "bad");
@@ -407,7 +377,7 @@
 
   $("pop-history-clear").addEventListener("click", async () => {
     try {
-      if (api && api.storage && api.storage.local) await api.storage.local.remove(HISTORY_KEY);
+      await navigator.locks.request(HISTORY_KEY, () => api.storage.session.remove(HISTORY_KEY));
       state.history = [];
       state.historyExpanded = false;
       render();

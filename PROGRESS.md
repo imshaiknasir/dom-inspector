@@ -1,7 +1,9 @@
 # Progress
 
+See the [hands-on comparison](COMPARISON.md) and [wider coverage matrix](WORKFLOW-AUDIT.md). Status below describes implementation scope. The comparison report distinguishes measured results from open release checks.
+
 Clean-room MV3 build. Legend: **done**, **partial**, **todo**, **n/a** (deliberately
-not shipped). Last updated 17 Nov 2026.
+not shipped). See RELEASE.md for verification before publication.
 
 ## Surfaces and layout
 
@@ -11,7 +13,7 @@ not shipped). Last updated 17 Nov 2026.
 | DevTools Elements sidebar pane | done | `createSidebarPane` → `panel/panel.html` |
 | Chrome side panel | done | same panel; the toolbar popup opens it (the icon itself opens the popup) |
 | Toolbar action popup (pick, panel, healing, recent, copy) | done | `src/popup/*`; `action.default_popup` in manifest |
-| Recent pick history in popup | done | every new panel pick is recorded (restores are not duplicated); popup shows four with **Show all**, keeps the full count and can clear them |
+| Recent pick history in popup | done | opt-in session list of up to 12 distinct locators across tabs, with **Show all** and **Clear**. Pending browser verification |
 | Popup keyboard shortcuts | done | `P` pick, `O` open, `H` healing, `R` refresh, `T` test best, `C` copy last |
 | Shared panel for both surfaces | done | `src/panel/*`; detects `chrome.devtools` |
 | Element information card | done | tag, id, classes, role, accessible name, text, visibility, URL, frame/shadow context |
@@ -27,7 +29,7 @@ not shipped). Last updated 17 Nov 2026.
 | Cancel with Stop / `Esc` | done | panel button + key handling |
 | Continuous picking mode | done | panel toggle sends `continuous: true` |
 | Picks inside open shadow roots and same-origin iframes | done | all-frame content scripts; payload carries chain |
-| Closed shadow root / cross-origin iframe message | partial | refused by browsers; badge/hint only |
+| Closed shadow root / cross-origin iframe message | partial | host-only warning where detectable, no closed-root traversal |
 | Restore last picked element | done | `DI_GET_LAST` + `chrome.storage.session` fallback |
 | Context-menu pick and copy-best actions | done | worker context menus + content bridge |
 
@@ -51,7 +53,7 @@ not shipped). Last updated 17 Nov 2026.
 | Playwright text / alt / title / CSS / ID | done | plus `:visible`, `:has-text`, `:text-is`, `:text` |
 | Playwright nth/first/last fallback | done | `.nth()` fallback when nothing is unique |
 | Playwright `frameLocator` chains | done | generated inside same-origin frames |
-| Playwright language conversion (JS/Python/Java/C#) | partial | panel-side best-effort; Java/C# option objects not compiler-verified |
+| Playwright language conversion (JS/Python/Java/C#) | partial | restricted literal chains only; unsupported forms reported, and output needs target toolchain and regex-dialect checks |
 | Selenium id/name/className/tagName/linkText/partialLinkText | done | rendered as `By.*` with counts |
 | Selenium cssSelector/xpath values | done | `By.cssSelector` / `By.xpath` |
 | Cypress `cy.get` / `cy.xpath` | done | `formats.js` |
@@ -80,38 +82,45 @@ not shipped). Last updated 17 Nov 2026.
 | Saved locator import / export | done | JSON/CSV import with dedupe + JSON/CSV export |
 | Saved locators → Playwright POM snippet | done | `POM` downloads a `PageLocators` class with testable saved entries; comment labels are sanitised |
 | Saved locator delete / clear | done | confirm before clearing all |
+| CSS and XPath attribute autocomplete | done | selection-scoped value and name suggestions, keyboard and pointer input |
 | Editable locator tester with live count | done | debounced, no highlight while typing |
 | Test & highlight + clear | done | scrolls first match into view |
 | Click / Hover / Type action tester | partial | best-effort via `chrome.scripting`; open roots + same-origin frames; CSS/XPath/getBy/locator chains/engines/modifiers/regex args and `:visible`; Playwright-aligned role, landmark, accessible-name and text rules |
 | Playwright `await` toggle | done | JavaScript output only |
-| Scroll DOM / show matching node | partial | test highlights and scrolls to first match |
-| Attribute filter / row visibility checkboxes | partial | text + strategy filters (ID/attribute/class/text/path/semantic); no per-attribute generation filter |
-| Batch/POM multi-column table, XLS import/export | partial | saved list with reorder + JSON/CSV import/export; no multi-column grid or XLS |
+| Scroll DOM / show matching node | partial | tester re-resolves previous/next matches and scrolls to one, without a DevTools node reveal |
+| Inspect transient matches | partial | optional 15-second watch reports samples, observed count changes and estimated visibility without pausing scripts; short changes can be missed |
+| Attribute filter / row visibility checkboxes | partial | text + strategy filters (ID/attribute/class/text/path/semantic); custom CSS/XPath attribute lists, exclusions and optional attribute-free ranked rows |
+| Batch/POM multi-column table, XLS import/export | partial | saved list with reorder + JSON/CSV import/export; recording table, bounded page scan, JavaScript and TypeScript classes, CSV and two-column XLSX export; no XLSX import or editable grid |
 | Batch selector healing | done | paste lines, check counts, flag broken/non-unique, fix via repair engine with unique-candidate verification, JSON/CSV report |
 | Fix-selector repair loop | done | `content/repair.js`; panel batch fix verifies every suggestion and tries unique CSS/XPath/Playwright candidates |
 | Single-locator Fix in tester | done | **Fix** calls `DI_FIX`, replaces the input and re-validates/highlights |
-| Recorder / TestCase Studio | todo | out of scope |
+| Page object recorder | done | panel-memory picks, table, copy, JavaScript/TypeScript and CSV/XLSX export |
+| Test builder and Selenium converter | partial | Playwright row shortcuts, reorderable JS skeletons, custom test ID configuration and batch conversion of literal By calls, Python pairs and single-strategy FindBy annotations |
+| ARIA snapshot | partial | role/name approximation with selected checked and pressed mixed states, disabled and expanded states, and version-gated assertion; not a complete accessibility tree |
+| Bulk XPath maintenance | partial | static quoted expressions, source lines, some dynamic-template warnings and live counts |
 | Ads / login / profile / premium gates | n/a | intentionally removed; everything is local |
+
+Ancestor-data CSS paths use a unique eligible ancestor in the current root and bounded structural segments. Their stability is heuristic; exclusions and skip-attributes settings apply.
 
 ## Validation and messaging
 
 | Feature | Status | Notes |
 |---|---|---|
 | Auto-detect CSS / XPath / Playwright | done | `validate.js` + panel live badge |
-| Match counts for typed locators | done | content engine, per frame |
+| Match counts for typed locators | done | top document with same-origin fallback or explicit aggregate |
 | Parser error reporting | done | native CSS/XPath/engine errors |
-| Highlight all matches, scroll first | done | `validate.highlight` |
-| Multi-frame aggregate counts | partial | count comes from a responding frame |
+| Highlight up to 500 matches, scroll first | done | `validate.highlight` |
+| Multi-frame aggregate counts | partial | top document answers by default. Optional same-origin aggregate CSS/XPath in tester, automatic in batch, script checks and MCP verification. Explicit Playwright frame scope |
 | Versioned message contract | partial | explicit `DI_*` messages; worker also caches last pick |
-| Local-only storage | done | `di:panel:*`; open surfaces sync saved locators/history via storage events; no remote |
+| Local-only storage | done | `di:panel:*`; saved locators persist locally, optional recent picks use session storage; no remote |
 
 ## Tests, docs and quality
 
 | Item | Status | Notes |
 |---|---|---|
-| Unit suites (CSS/XPath/Playwright/formats/validate/util/manifest/panel) | done | 236 checks: 232 pass, 4 tracked `todo` parity probes |
+| Unit suites (CSS/XPath/Playwright/formats/validate/util/manifest/panel) | done | run npm run test:unit |
 | Panel contract tests | done | ids, duplicate ids and local scripts checked |
-| Extension e2e suites | done | 50/50 checks, including popup history, axes, tester Fix, action runner, collapsible cards, saved filter/re-check/reorder/repair, cross-page saved guards, CSV formula safety, POM export, JSON/CSV import, settings recovery and batch healing |
+| Extension e2e suites | done | Chromium, including popup history, axes, tester Fix, action runner, collapsible cards, saved filter/re-check/reorder/repair, cross-page saved guards, CSV formula safety, POM export, JSON/CSV import, settings recovery and batch healing |
 | Panel smoke test | done | headless Chrome with stubbed extension API |
 | README with install, features, architecture, limits | done | this folder |
 | No build step (plain JS/HTML/CSS) | done | no WASM, Rust, TypeScript or bundler |
@@ -144,7 +153,18 @@ See `git log` for the complete history. Recent work across the team:
 
 ## Next candidates
 
-1. Multi-column POM grid and XLS import/export (reorder, JSON/CSV already done).
-2. Per-attribute generation filter and per-row visibility controls.
-3. Aggregate Playwright counts across frames and a choose-frame action flow.
-4. Multi-frame aggregate testing for Playwright actions and locator counts.
+1. Editable POM fields and native spreadsheet import/export beyond CSV.
+2. Per-row visibility controls.
+3. Frame picker for building explicit Playwright chains.
+4. Compare explicit frame chains to real Playwright without broadening action scope.
+
+## Remaining workflow checks
+
+Static findings in priority order. These are open items for future verification and implementation.
+
+1. **Repair safety.** Panel fixes now require the same proposed node and withhold failed suggestions. Verify decoys, replacements and ambiguous proposals. Human review is still required for heuristic matches.
+2. **Reuse across tools.** The live verifier accepts more Playwright expressions than the test builder and recorder. Preserve supported frame, scope and filter semantics across export, and explain unsupported expressions before generating code. Compare exported targets with the picked node.
+3. **Conversion and maintenance.** The Selenium converter accepts a literal locator or supported wrapper. Accessible names can differ from link text. Generated Selenium steps have different waits and first-match behavior. Script extraction handles static strings and checks up to 500 distinct XPath expressions. Check the new source locations and skipped template warnings against comments and mixed scripts.
+4. **Accessibility and editing.** The bounded role/name snapshot omits many states and some slotted content. Autocomplete is limited to attribute contexts in CSS and XPath. Compare snapshots with Playwright on stateful controls and keep suggestions scoped to the current selection.
+
+Closed shadow contents remain inaccessible. Cross-origin frame boundaries require explicit diagnostics. These limitations apply independently of the extension's price or login requirements.

@@ -8,10 +8,19 @@ const { ROOT, launchBrowser, openFixture } = require('../helpers/harness');
 let browser;
 let page;
 
+const installActionHelper = async (tab) => tab.evaluate(() => {
+  window.performAction = (kind, type, value, text) => {
+    const token = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+    DIPanel.pageAction(kind, type, value, '', false, undefined, token);
+    return DIPanel.pageAction(kind, type, value, text, true, undefined, token);
+  };
+});
+
 before(async () => {
   browser = await launchBrowser();
   page = await openFixture(browser, 'fixture.html');
   await page.addScriptTag({ path: path.join(ROOT, 'src/panel/panel-actions.js') });
+  await installActionHelper(page);
 });
 
 after(async () => { if (browser) await browser.close(); });
@@ -30,7 +39,7 @@ test('panel actions: click performs on the resolved element', async () => {
     const el = document.getElementById('save');
     let clicks = 0;
     el.addEventListener('click', () => { clicks += 1; });
-    const result = DIPanel.pageAction('click', 'css', '#save', '', true);
+    const result = performAction('click', 'css', '#save', '');
     return { result, clicks };
   });
   assert.equal(out.result.matched, 1);
@@ -43,7 +52,7 @@ test('panel actions: hover dispatches mouse events', async () => {
     const el = document.getElementById('link');
     let hovers = 0;
     el.addEventListener('mouseover', () => { hovers += 1; });
-    const result = DIPanel.pageAction('hover', 'css', '#link', '', true);
+    const result = performAction('hover', 'css', '#link', '');
     return { result, hovers };
   });
   assert.equal(out.result.performed, true);
@@ -54,8 +63,8 @@ test('panel actions: type fills text fields and rejects buttons', async () => {
   const out = await page.evaluate(() => {
     const input = document.getElementById('email');
     input.value = '';
-    const typed = DIPanel.pageAction('type', 'css', '#email', 'hello@example.com', true);
-    const button = DIPanel.pageAction('type', 'css', '#save', 'nope', true);
+    const typed = performAction('type', 'css', '#email', 'hello@example.com');
+    const button = performAction('type', 'css', '#save', 'nope');
     return { typed, value: input.value, button };
   });
   assert.equal(out.typed.typable, true);
@@ -180,15 +189,16 @@ test('panel actions: refuse hidden and disabled targets', async () => {
       <input id="number" type="number">
     </body></html>`);
     await local.addScriptTag({ path: path.join(ROOT, 'src/panel/panel-actions.js') });
+    await installActionHelper(local);
     const out = await local.evaluate(() => ({
-      hidden: DIPanel.pageAction('click', 'css', '#hidden', '', true),
-      disabled: DIPanel.pageAction('click', 'css', '#disabled', '', true),
-      aria: DIPanel.pageAction('click', 'css', '#aria-disabled', '', true),
-      hover: DIPanel.pageAction('hover', 'css', '#disabled', '', true),
-      type: DIPanel.pageAction('type', 'css', '#disabled-input', 'text', true),
-      ariaInput: DIPanel.pageAction('type', 'css', '#aria-input', 'text', true),
-      checkbox: DIPanel.pageAction('type', 'css', '#checkbox', 'yes', true),
-      number: DIPanel.pageAction('type', 'css', '#number', '5', true)
+      hidden: performAction('click', 'css', '#hidden', ''),
+      disabled: performAction('click', 'css', '#disabled', ''),
+      aria: performAction('click', 'css', '#aria-disabled', ''),
+      hover: performAction('hover', 'css', '#disabled', ''),
+      type: performAction('type', 'css', '#disabled-input', 'text'),
+      ariaInput: performAction('type', 'css', '#aria-input', 'text'),
+      checkbox: performAction('type', 'css', '#checkbox', 'yes'),
+      number: performAction('type', 'css', '#number', '5')
     }));
     assert.deepEqual(
       { hidden: [out.hidden.performed, out.hidden.error], disabled: [out.disabled.performed, out.disabled.error] },
@@ -203,4 +213,313 @@ test('panel actions: refuse hidden and disabled targets', async () => {
   } finally {
     await local.close();
   }
+});
+
+test('panel actions: reject unsafe regexes and accept anchored repetitions', async () => {
+  const out = await page.evaluate(() => [
+    DIPanel.pageAction('click', 'playwright', "page.getByRole('button', { name: /(a+)+$/ })", '', false).matched,
+    DIPanel.pageAction('click', 'playwright', "page.getByRole('button', { name: /^Save.*/ })", '', false).matched
+  ]);
+  assert.deepEqual(out, [0, 1]);
+});
+
+test('panel actions: prefer the content resolver and never fall back after its errors', async () => {
+  const out = await page.evaluate(() => {
+    const previous = globalThis.DI;
+    let calls = 0;
+    globalThis.DI = { validate: { resolvePlaywright(value, doc) {
+      calls++;
+      if (value.includes('invalid')) throw new Error('Unsupported locator');
+      return [doc.getElementById('save')];
+    } } };
+    try {
+      const ok = DIPanel.pageAction('click', 'playwright', 'page.getByText("getByRole(heading)")', '', false);
+      const bad = DIPanel.pageAction('click', 'playwright', 'page.getByText("invalid")', '', true);
+      return { ok, bad, calls };
+    } finally { globalThis.DI = previous; }
+  });
+  assert.equal(out.calls, 2);
+  assert.equal(out.ok.tag, 'button');
+  assert.equal(out.bad.performed, false);
+  assert.equal(out.bad.error, 'Unsupported locator');
+});
+
+test('panel actions: reject method-like literals if the content resolver is unavailable', async () => {
+  const out = await page.evaluate(() => {
+    const previous = globalThis.DI;
+    delete globalThis.DI;
+    try { return DIPanel.pageAction('click', 'playwright', `page.getByText(".getByRole('heading')")`, '', true); }
+    finally { globalThis.DI = previous; }
+  });
+  assert.equal(out.performed, false);
+  assert.match(out.error, /requires the content-script resolver/);
+});
+
+test('panel actions: quoted method text targets the intended element and ambiguous Playwright actions are refused', async () => {
+  const out = await page.evaluate(() => {
+    const container = document.createElement('div');
+    container.innerHTML = '<h1>Unrelated heading</h1><button id="di-test-text"></button><button class="di-ambiguous">One</button><button class="di-ambiguous">Two</button>';
+    document.body.appendChild(container);
+    const target = container.querySelector('#di-test-text');
+    target.textContent = ".getByRole('heading')";
+    let textClicks = 0, headingClicks = 0, ambiguousClicks = 0;
+    target.addEventListener('click', () => textClicks++);
+    container.querySelector('h1').addEventListener('click', () => headingClicks++);
+    container.querySelectorAll('.di-ambiguous').forEach(node => node.addEventListener('click', () => ambiguousClicks++));
+    try {
+      const text = performAction('click', 'playwright', `page.getByText(".getByRole('heading')", { exact: true })`, '');
+      const probe = DIPanel.pageAction('click', 'playwright', "page.locator('.di-ambiguous')", '', false);
+      const action = performAction('click', 'playwright', "page.locator('.di-ambiguous')", '');
+      return { text, probe, action, textClicks, headingClicks, ambiguousClicks };
+    } finally { container.remove(); }
+  });
+  assert.equal(out.text.performed, true);
+  assert.equal(out.textClicks, 1);
+  assert.equal(out.headingClicks, 0);
+  assert.equal(out.probe.matched, 2);
+  assert.equal(out.probe.error, null);
+  assert.equal(out.action.matched, 2);
+  assert.equal(out.action.performed, false);
+  assert.match(out.action.error, /matched 2 elements/);
+  assert.equal(out.ambiguousClicks, 0);
+});
+
+test('panel actions: a probed token permits one action and cannot be replayed', async () => {
+  const out = await page.evaluate(() => {
+    const el = document.createElement('button');
+    el.id = 'di-token-success';
+    document.body.append(el);
+    let clicks = 0;
+    el.addEventListener('click', () => clicks++);
+    const token = crypto.randomUUID();
+    try {
+      const probe = DIPanel.pageAction('click', 'css', '#di-token-success', '', false, undefined, token);
+      const action = DIPanel.pageAction('click', 'css', '#di-token-success', '', true, undefined, token);
+      const replay = DIPanel.pageAction('click', 'css', '#di-token-success', '', true, undefined, token);
+      return { probe, action, replay, clicks };
+    } finally { el.remove(); }
+  });
+  assert.equal(out.probe.matched, 1);
+  assert.equal(out.probe.performed, false);
+  assert.equal(out.action.performed, true);
+  assert.equal(out.replay.performed, false);
+  assert.ok(out.replay.error);
+  assert.equal(out.clicks, 1);
+});
+
+test('panel actions: reject a clone replacing the probed target', async () => {
+  const out = await page.evaluate(() => {
+    const el = document.createElement('button');
+    el.id = 'di-token-clone';
+    document.body.append(el);
+    let clicks = 0;
+    const token = crypto.randomUUID();
+    try {
+      const probe = DIPanel.pageAction('click', 'css', '#di-token-clone', '', false, undefined, token);
+      const clone = el.cloneNode(true);
+      clone.addEventListener('click', () => clicks++);
+      el.replaceWith(clone);
+      const action = DIPanel.pageAction('click', 'css', '#di-token-clone', '', true, undefined, token);
+      clone.remove();
+      return { probe, action, clicks };
+    } finally { el.remove(); }
+  });
+  assert.equal(out.probe.matched, 1);
+  assert.equal(out.action.performed, false);
+  assert.ok(out.action.error);
+  assert.equal(out.clicks, 0);
+});
+
+test('panel actions: reject ambiguity introduced after the probe', async () => {
+  const out = await page.evaluate(() => {
+    const container = document.createElement('div');
+    container.innerHTML = '<button class="di-token-ambiguous">One</button>';
+    document.body.append(container);
+    let clicks = 0;
+    container.addEventListener('click', () => clicks++);
+    const token = crypto.randomUUID();
+    try {
+      const probe = DIPanel.pageAction('click', 'css', '.di-token-ambiguous', '', false, undefined, token);
+      container.insertAdjacentHTML('beforeend', '<button class="di-token-ambiguous">Two</button>');
+      const action = DIPanel.pageAction('click', 'css', '.di-token-ambiguous', '', true, undefined, token);
+      return { probe, action, clicks };
+    } finally { container.remove(); }
+  });
+  assert.equal(out.probe.matched, 1);
+  assert.equal(out.action.matched, 2);
+  assert.equal(out.action.performed, false);
+  assert.ok(out.action.error);
+  assert.equal(out.clicks, 0);
+});
+
+test('panel actions: reject a target adopted into another document', async () => {
+  const out = await page.evaluate(() => {
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    const el = document.createElement('button');
+    el.id = 'di-token-adopted';
+    document.body.append(el);
+    let clicks = 0;
+    el.addEventListener('click', () => clicks++);
+    const token = crypto.randomUUID();
+    try {
+      const probe = DIPanel.pageAction('click', 'css', '#di-token-adopted', '', false, undefined, token);
+      frame.contentDocument.body.append(el);
+      const action = DIPanel.pageAction('click', 'css', '#di-token-adopted', '', true, undefined, token);
+      return { probe, action, clicks, adopted: el.ownerDocument === frame.contentDocument };
+    } finally { el.remove(); frame.remove(); }
+  });
+  assert.equal(out.probe.matched, 1);
+  assert.equal(out.adopted, true);
+  assert.equal(out.action.performed, false);
+  assert.ok(out.action.error);
+  assert.equal(out.clicks, 0);
+});
+
+test('panel actions: reject typing when focus replaces the probed target', async () => {
+  const out = await page.evaluate(() => {
+    const input = document.createElement('input');
+    input.id = 'di-token-focus';
+    document.body.append(input);
+    let replacement;
+    input.addEventListener('focus', () => {
+      replacement = input.cloneNode();
+      input.replaceWith(replacement);
+    }, { once: true });
+    const token = crypto.randomUUID();
+    try {
+      const probe = DIPanel.pageAction('type', 'css', '#di-token-focus', 'new value', false, undefined, token);
+      const action = DIPanel.pageAction('type', 'css', '#di-token-focus', 'new value', true, undefined, token);
+      return { probe, action, originalValue: input.value, replacementValue: replacement && replacement.value };
+    } finally { input.remove(); if (replacement) replacement.remove(); }
+  });
+  assert.equal(out.probe.matched, 1);
+  assert.equal(out.action.performed, false);
+  assert.ok(out.action.error);
+  assert.equal(out.originalValue, '');
+  assert.equal(out.replacementValue, '');
+});
+
+test('panel actions: missing probe, hidden embedding frame and interrupted hover fail safely', async () => {
+  const out = await page.evaluate(() => {
+    const host = document.createElement('div');
+    host.innerHTML = '<iframe hidden></iframe><button id="interrupt">Hover</button>';
+    document.body.append(host);
+    try {
+      const frame = host.querySelector('iframe');
+      frame.contentDocument.body.innerHTML = '<button id="invisible-child">Hidden</button>';
+      const button = host.querySelector('button');
+      const events = [];
+      for (const name of ['click', 'mouseover', 'mouseenter', 'mousemove']) {
+        button.addEventListener(name, () => {
+          events.push(name);
+          button.remove();
+        });
+      }
+      const missing = DIPanel.pageAction('click', 'css', '#interrupt', '', true);
+      const hidden = performAction('click', 'css', '#invisible-child', '');
+      const hover = performAction('hover', 'css', '#interrupt', '');
+      return { missing, hidden, hover, events };
+    } finally { host.remove(); }
+  });
+  assert.equal(out.missing.performed, false);
+  assert.equal(out.hidden.performed, false);
+  assert.match(out.hidden.error, /not visible/);
+  assert.equal(out.hover.partial, true);
+  assert.equal(out.hover.performed, false);
+  assert.deepEqual(out.events, ['mouseover']);
+});
+
+test('panel actions: stop typing if input replaces the target', async () => {
+  const out = await page.evaluate(() => {
+    const input = document.createElement('input');
+    input.id = 'di-type-input-replace';
+    document.body.append(input);
+    const events = [];
+    let clone;
+    for (const name of ['input', 'change', 'keyup']) input.addEventListener(name, () => {
+      events.push(name);
+      if (name === 'input') { clone = input.cloneNode(); input.replaceWith(clone); }
+    });
+    const token = crypto.randomUUID();
+    try {
+      DIPanel.pageAction('type', 'css', '#di-type-input-replace', 'hello', false, undefined, token);
+      const action = DIPanel.pageAction('type', 'css', '#di-type-input-replace', 'hello', true, undefined, token);
+      return { action, events, value: input.value };
+    } finally { input.remove(); if (clone) clone.remove(); }
+  });
+  assert.equal(out.action.performed, false);
+  assert.equal(out.action.partial, true);
+  assert.ok(out.action.error);
+  assert.equal(out.value, 'hello');
+  assert.deepEqual(out.events, ['input']);
+});
+
+test('panel actions: stop typing if change disconnects the target', async () => {
+  const out = await page.evaluate(() => {
+    const input = document.createElement('input');
+    input.id = 'di-type-change-remove';
+    document.body.append(input);
+    const events = [];
+    for (const name of ['input', 'change', 'keyup']) input.addEventListener(name, () => {
+      events.push(name);
+      if (name === 'change') input.remove();
+    });
+    const token = crypto.randomUUID();
+    try {
+      DIPanel.pageAction('type', 'css', '#di-type-change-remove', 'hello', false, undefined, token);
+      const action = DIPanel.pageAction('type', 'css', '#di-type-change-remove', 'hello', true, undefined, token);
+      return { action, events, value: input.value };
+    } finally { input.remove(); }
+  });
+  assert.equal(out.action.performed, false);
+  assert.equal(out.action.partial, true);
+  assert.ok(out.action.error);
+  assert.equal(out.value, 'hello');
+  assert.deepEqual(out.events, ['input', 'change']);
+});
+
+test('panel actions: stop typing if input makes the locator ambiguous', async () => {
+  const out = await page.evaluate(() => {
+    const container = document.createElement('div');
+    container.innerHTML = '<input class="di-type-ambiguous">';
+    document.body.append(container);
+    const input = container.firstElementChild;
+    const events = [];
+    for (const name of ['input', 'change', 'keyup']) input.addEventListener(name, () => {
+      events.push(name);
+      if (name === 'input') container.append(input.cloneNode());
+    });
+    const token = crypto.randomUUID();
+    try {
+      DIPanel.pageAction('type', 'css', '.di-type-ambiguous', 'hello', false, undefined, token);
+      const action = DIPanel.pageAction('type', 'css', '.di-type-ambiguous', 'hello', true, undefined, token);
+      return { action, events, value: input.value };
+    } finally { container.remove(); }
+  });
+  assert.equal(out.action.performed, false);
+  assert.equal(out.action.partial, true);
+  assert.ok(out.action.error);
+  assert.equal(out.value, 'hello');
+  assert.deepEqual(out.events, ['input']);
+});
+
+test('panel actions: successful typing dispatches input, change and keyup in order', async () => {
+  const out = await page.evaluate(() => {
+    const input = document.createElement('input');
+    input.id = 'di-type-events';
+    document.body.append(input);
+    const events = [];
+    for (const name of ['input', 'change', 'keyup']) input.addEventListener(name, () => events.push(name));
+    const token = crypto.randomUUID();
+    try {
+      const probe = DIPanel.pageAction('type', 'css', '#di-type-events', 'hello', false, undefined, token);
+      const action = DIPanel.pageAction('type', 'css', '#di-type-events', 'hello', true, undefined, token);
+      return { probe, action, events, value: input.value };
+    } finally { input.remove(); }
+  });
+  assert.equal(out.probe.matched, 1);
+  assert.equal(out.action.performed, true);
+  assert.equal(out.value, 'hello');
+  assert.deepEqual(out.events, ['input', 'change', 'keyup']);
 });

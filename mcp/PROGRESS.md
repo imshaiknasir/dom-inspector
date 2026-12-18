@@ -2,7 +2,7 @@
 
 Last updated: 20 Nov 2026
 
-## Done
+## Historical results before sandbox hardening
 
 - Read the job objective and audited the extension's shared locator modules
   (`src/content/util.js`, `css.js`, `xpath.js`, `playwright.js`, `formats.js`,
@@ -33,11 +33,6 @@ Last updated: 20 Nov 2026
 - Final verification: `npm test` passes end to end — 245 unit pass (5 known
   todo), 54 e2e pass, and 19 MCP cases pass.
 
-## In progress
+## Working candidate after review 5
 
-- None.
-
-## Next
-
-- No open work. To resume after a change, re-run `npm test` and check
-  `gh run list --limit 3` for a green workflow.
+Static changes require the Chromium sandbox and add operator-controlled origin checks and offline HTML. See [security and migration](SECURITY.md). Launch policy tests and loopback integration regressions are prepared. No runtime validation has been performed on this candidate. Prior pass counts do not apply.

@@ -134,3 +134,33 @@ test('cssAttr escapes backslashes, quotes and control whitespace', async () => {
   assert.equal(out.carriage, 'a\\d b');
   assert.equal(out.formfeed, 'a\\c b');
 });
+
+test('cssEscape fallback handles leading digits and control characters', async () => {
+  const out = await page.evaluate(() => {
+    const original = CSS.escape;
+    CSS.escape = undefined;
+    try { return ['1st', '-1', '-', 'a:b', '\n'].map(DI.util.cssEscape); }
+    finally { CSS.escape = original; }
+  });
+  assert.deepEqual(out, ['\\31 st', '-\\31 ', '\\-', 'a\\:b', '\\a ']);
+});
+
+test('scopedCss constrains ancestor selectors and preserves groups, nth and shadow traversal', async () => {
+  const out = await page.evaluate(() => {
+    const host = document.createElement('div');
+    host.innerHTML = '<section class="scope"><button id="scoped-first" data-value="a,b">one</button><button id="scoped-second">two</button><div class="host"></div></section>';
+    document.body.append(host);
+    const scope = host.querySelector('.scope');
+    scope.querySelector('.host').attachShadow({ mode: 'open' }).innerHTML = '<button id="scoped-shadow">shadow</button>';
+    const query = selector => DI.util.scopedCss(selector, scope).map(el => el.id);
+    let rejects = false;
+    try { query(':is(body button)'); } catch (_) { rejects = true; }
+    const result = { outside: query('body button'), groups: query('[data-value="a,b"], button:nth-of-type(2)'), shadow: query('button'), rejects };
+    host.remove();
+    return result;
+  });
+  assert.deepEqual(out.outside, []);
+  assert.deepEqual(out.groups, ['scoped-first', 'scoped-second']);
+  assert.deepEqual(out.shadow, ['scoped-first', 'scoped-second', 'scoped-shadow']);
+  assert.equal(out.rejects, true);
+});

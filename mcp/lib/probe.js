@@ -312,7 +312,7 @@
     const actualType = !type || type === "auto" ? DI.validate.detectType(value) : type;
     let result;
     try {
-      result = DI.validate.test(actualType, value);
+      result = DI.validate.test(actualType, value, { aggregateFrames: true });
     } catch (error) {
       return { ok: false, type: actualType, count: 0, unique: false, error: error.message, matches: [] };
     }
@@ -323,7 +323,10 @@
       count: result.count,
       unique: result.count === 1,
       error: result.error,
-      matches: result.elements.slice(0, limit).map(describe)
+      matches: result.elements.slice(0, limit).map(el => ({
+        ...describe(el),
+        frame: el.ownerDocument === document ? null : el.ownerDocument.URL
+      }))
     };
   };
 
@@ -374,9 +377,10 @@
       const analysis = M.analyze(picked.element);
       const choice = recommend(analysis, prefer);
       return {
-        ok: true,
-        status: "healed",
+        ok: Boolean(choice),
+        status: choice ? "healed" : "not-unique",
         reason: "non-unique",
+        error: choice ? null : "No unique replacement was found",
         fixed: choice ? choice.value : null,
         type: choice ? choice.format : null,
         selectedIndex: picked.at,
@@ -473,6 +477,49 @@
     "[role=menuitem]",
     "[role=option]"
   ].join(", ");
+
+  // Declarative object for top-document light DOM. Form scope contains DOM
+  // descendants only, not controls associated through a form attribute.
+  // Structural locators avoid reading editable values or accessible captions.
+  M.pageObject = (formSelector, limit, includeHidden) => {
+    let root = document;
+    if (formSelector) {
+      let forms;
+      try { forms = document.querySelectorAll(formSelector); }
+      catch (error) { return { error: error.message }; }
+      if (forms.length !== 1 || forms[0].localName !== "form") {
+        return { error: "formSelector must match exactly one form in the top document" };
+      }
+      root = forms[0];
+    }
+    let elements = Array.from(root.querySelectorAll(DEFAULT_SELECTOR));
+    if (!includeHidden) elements = elements.filter((el) => {
+      try { return U.isVisible(el); } catch (_) { return false; }
+    });
+    const total = elements.length;
+    const entries = elements.slice(0, limit).map((el, index) => {
+      const parts = [];
+      for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+        const siblings = node.parentElement ? Array.from(node.parentElement.children).filter(
+          sibling => sibling.localName === node.localName && sibling.namespaceURI === node.namespaceURI
+        ) : [node];
+        parts.unshift(`${CSS.escape(node.localName)}:nth-of-type(${siblings.indexOf(node) + 1})`);
+      }
+      const selector = parts.join(" > ");
+      let locator = null;
+      try {
+        const matches = document.querySelectorAll(selector);
+        if (matches.length === 1 && matches[0] === el) locator = `page.locator(${JSON.stringify(selector)})`;
+      } catch (_) { /* leave an unsupported target without a locator */ }
+      return {
+        index,
+        name: String(U.attr(el, "name") || U.attr(el, "id") || `element${index + 1}`).slice(0, TEXT_LIMIT),
+        tag: U.tagOf(el),
+        locator
+      };
+    });
+    return { scope: formSelector ? "form" : "page", formSelector: formSelector || null, total, entries };
+  };
 
   M.list = (selector, limit, includeHidden) => {
     const wanted = selector && String(selector).trim() ? String(selector).trim() : DEFAULT_SELECTOR;

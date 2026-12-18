@@ -463,3 +463,109 @@ test('playwright: exact attribute matching preserves whitespace', async () => {
     await local.close();
   }
 });
+
+test('playwright: labelledby takes precedence and absent attributes do not match empty values', async () => {
+  const result = await page.evaluate(() => {
+    const container = document.createElement('div');
+    container.innerHTML = '<span id="precedence-label">From reference</span><button aria-label="Other" aria-labelledby="precedence-label"></button><input placeholder="">';
+    document.body.append(container);
+    const button = container.querySelector('button');
+    const result = {
+      name: DI.playwright.accessibleName(button),
+      count: DI.playwright.countExpr("page.getByPlaceholder('', { exact: true })"),
+      verified: DI.validate.test('playwright', "page.getByPlaceholder('', { exact: true })").count
+    };
+    container.remove();
+    return result;
+  });
+  assert.equal(result.name, 'From reference');
+  assert.equal(result.count, 1);
+  assert.equal(result.verified, 1);
+});
+
+test('playwright: preferences control test id, version and quote style', async () => {
+  const result = await page.evaluate(() => {
+    const el = document.createElement('button');
+    el.setAttribute('data-qa', 'save"item');
+    el.textContent = 'Save';
+    document.body.append(el);
+    DI.preferences = { testId: 'data-qa', version: 49, quote: 'double' };
+    const generated = DI.playwright.generate(el);
+    const expression = generated.find((c) => c.type === 'getByTestId').selector;
+    const count = DI.playwright.countExpr(expression);
+    const verified = DI.validate.test('playwright', expression).count;
+    DI.preferences.version = 26;
+    const old = DI.playwright.generate(el).map((c) => c.selector);
+    delete DI.preferences;
+    el.remove();
+    return { expression, count, verified, old };
+  });
+  assert.match(result.expression, /getByTestId\("save\\"item"\)/);
+  assert.equal(result.count, 1);
+  assert.equal(result.verified, 1);
+  assert.ok(result.old.length);
+  assert.ok(result.old.every((value) => !value.includes('.getBy')));
+});
+
+test('playwright: duplicate frame names select the intended frame', async () => {
+  const result = await page.evaluate(() => {
+    const a = document.createElement('iframe');
+    const b = document.createElement('iframe');
+    a.name = b.name = 'duplicate-frame-test';
+    document.body.append(a, b);
+    const target = b.contentDocument.createElement('button');
+    target.textContent = 'Inside';
+    b.contentDocument.body.append(target);
+    const candidate = DI.playwright.generate(target).find((c) => c.type === 'getByRole' && c.count === 1);
+    const resolved = candidate && DI.validate.resolve('playwright', candidate.selector).elements[0] === target;
+    DI.preferences = { version: 16 };
+    const old = DI.playwright.generate(target);
+    delete DI.preferences;
+    a.remove(); b.remove();
+    return { candidate, resolved, old };
+  });
+  assert.match(result.candidate.selector, /frameLocator\(.*\)\.nth\(1\)/);
+  assert.equal(result.resolved, true);
+  assert.deepEqual(result.old, []);
+});
+
+test('playwright: rejects expensive regex patterns while accepting bounded safe patterns', async () => {
+  const out = await page.evaluate(() => {
+    const compile = DI.playwright.buildRegex;
+    return ['(a+)+$', 'a+$', '^(a|aa)+$', '^a+a+$', '(?=a)', '(a)\\1'].map((body) => !!compile(body, 'i'))
+      .concat([!!compile('^a+$', 'i'), !!compile('Edit', 'i'), !!compile('^a+$', 'm')]);
+  });
+  assert.deepEqual(out, [false, false, false, false, false, false, true, true, false]);
+});
+
+test('playwright: countExpr resolves framed expressions and ignores frame-like text in strings', async () => {
+  const result = await page.evaluate(() => {
+    const frame = document.createElement('iframe');
+    frame.id = "frame'quoted";
+    document.body.append(frame);
+    frame.contentDocument.body.innerHTML = '<button>Inside</button>';
+    const el = document.createElement('div');
+    el.textContent = ".frameLocator('#missing')";
+    document.body.append(el);
+    const framed = `page.frameLocator(${JSON.stringify(`[id="frame'quoted"]`)}).getByRole('button', { name: 'Inside' })`;
+    const text = `page.getByText(".frameLocator('#missing')", { exact: true })`;
+    const result = { framed: DI.playwright.countExpr(framed), validation: DI.validate.test('playwright', framed).count,
+      text: DI.validate.test('playwright', text).count };
+    frame.remove(); el.remove();
+    return result;
+  });
+  assert.deepEqual(result, { framed: 1, validation: 1, text: 1 });
+});
+
+test('playwright: a custom test ID attribute cannot harvest a password value', async () => {
+  const rows = await page.evaluate(() => {
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.setAttribute('value', 'synthetic-pw-value');
+    document.body.append(input);
+    DI.preferences = { testId: 'value' };
+    try { return DI.playwright.generate(input); }
+    finally { delete DI.preferences; input.remove(); }
+  });
+  assert.doesNotMatch(JSON.stringify(rows), /synthetic-pw-value/);
+});

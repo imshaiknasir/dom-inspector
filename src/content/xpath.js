@@ -1,7 +1,7 @@
 /* DOM Inspector — XPath variants: relative, absolute, indexed, text/attribute, axes, SVG. */
 (() => {
   const DI = (globalThis.DI = globalThis.DI || {});
-  const { attr, rawAttr, tagOf, isSvgChild, normalizeText, xpathLiteral } = DI.util;
+  const { attr, rawAttr, tagOf, isSvg, normalizeText, xpathLiteral } = DI.util;
 
   const snapshot = (xpath, root = document) => {
     try {
@@ -19,7 +19,7 @@
   const inShadow = (el) => !!el.getRootNode().host;
 
   const attrPriority = [
-    "data-testid", "data-test", "data-cy", "name", "aria-label",
+    "data-testid", "data-test-id", "data-test", "data-cy", "name", "aria-label",
     "placeholder", "title", "alt", "role", "type", "value"
   ];
 
@@ -28,17 +28,20 @@
     // (including surrounding whitespace) and only reject empty/dynamic ones.
     const v = String(value == null ? "" : value);
     if (!v.trim() || v.length > 60) return "";
-    if (/^\d+$/.test(v)) return "";
+    if (DI.css.looksGenerated(v)) return "";
     if (/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(v)) return "";
     return v;
   };
 
   const segment = (el, includeText = true) => {
-    const tag = isSvgChild(el) ? "*" : tagOf(el);
-    const nameExpr = isSvgChild(el) ? `*[local-name()=${xpathLiteral(tagOf(el))}]` : tag;
-    const id = usableValue(rawAttr(el, "id"));
+    const tag = isSvg(el) ? "*" : tagOf(el);
+    const nameExpr = isSvg(el) ? `*[local-name()=${xpathLiteral(el.localName)}]` : tag;
+    const prefs = DI.util.attributePreferences();
+    const id = prefs.excluded.has("id") ? "" : usableValue(rawAttr(el, "id"));
     if (id) return `${nameExpr}[@id=${xpathLiteral(id)}]`;
-    for (const name of attrPriority) {
+    for (const name of new Set([prefs.testId, ...prefs.custom, ...attrPriority])) {
+      if (prefs.excluded.has(name)) continue;
+      if (name === "value" && tag === "input" && !["submit", "reset", "button"].includes(el.type)) continue;
       const value = usableValue(rawAttr(el, name));
       if (value) return `${nameExpr}[@${name}=${xpathLiteral(value)}]`;
     }
@@ -64,7 +67,7 @@
       }
       const same = Array.from(parent.children).filter((c) => c.tagName === node.tagName);
       const segment = node.namespaceURI === "http://www.w3.org/2000/svg"
-        ? `*[local-name()=${xpathLiteral(tag)}][${same.indexOf(node) + 1}]`
+        ? `*[local-name()=${xpathLiteral(node.localName)}][${same.indexOf(node) + 1}]`
         : `${tag}[${same.indexOf(node) + 1}]`;
       parts.unshift(segment);
       node = parent;
@@ -72,17 +75,17 @@
     return "/" + parts.join("/");
   };
 
-  const positionalRelative = (el) => {
+  const positionalRelative = (el, options = {}) => {
     const parts = [];
     let node = el;
     let anchor = "";
     for (let depth = 0; node && depth < 12; depth += 1) {
-      const tag = isSvgChild(node) ? "*" : tagOf(node);
+      const tag = isSvg(node) ? `*[local-name()=${xpathLiteral(node.localName)}]` : tagOf(node);
       const parent = node.parentElement;
       if (!parent) break;
       const same = Array.from(parent.children).filter((c) => c.tagName === node.tagName);
       parts.unshift(`${tag}[${same.indexOf(node) + 1}]`);
-      const id = usableValue(rawAttr(node, "id"));
+      const id = options.noAttributes || DI.util.attributePreferences().excluded.has("id") ? "" : usableValue(rawAttr(node, "id"));
       if (id) {
         anchor = `//*[@id=${xpathLiteral(id)}]`;
         parts.shift();
@@ -95,7 +98,7 @@
     return `//${parts.join("/")}`;
   };
 
-  const candidates = (el) => {
+  const candidates = (el, options = {}) => {
     const out = [];
     const stabilityFor = (strategy) => {
       if (strategy === "id") return 95;
@@ -115,31 +118,35 @@
       const nodes = snapshot(xpath, rootOf(el));
       let matched = nodes.length;
       const selectsTarget = nodes.includes(el);
-      if (matched === 1 && !selectsTarget) matched = 0;
+      if (!selectsTarget) matched = 0;
       out.push({ xpath, count: matched, selectsTarget, strategy, score, stability: stabilityFor(strategy) });
     };
     const rootOf = (node) => (node.getRootNode ? node.getRootNode() : document);
     if (inShadow(el)) return out;
 
-    const tag = isSvgChild(el) ? "*" : tagOf(el);
-    const id = usableValue(rawAttr(el, "id"));
+    const tag = isSvg(el) ? "*" : tagOf(el);
+    const prefs = DI.util.attributePreferences();
+    const id = options.noAttributes || prefs.excluded.has("id") ? "" : usableValue(rawAttr(el, "id"));
     if (id) {
       push(`//*[@id=${xpathLiteral(id)}]`, "id", 1);
       push(`//${tag}[@id=${xpathLiteral(id)}]`, "id+tag", 3);
     }
 
-    for (const name of attrPriority) {
+    for (const name of new Set([prefs.testId, ...prefs.custom, ...attrPriority])) {
+      if (options.noAttributes || prefs.excluded.has(name)) continue;
+      if (name === "value" && tag === "input" && !["submit", "reset", "button"].includes(el.type)) continue;
       const value = usableValue(rawAttr(el, name));
       if (!value) continue;
-      push(`//${tag}[@${name}=${xpathLiteral(value)}]`, `attr:${name}`, 10);
+      const score = name === prefs.testId ? 2 : prefs.custom.includes(name) ? 5 : 10;
+      push(`//${tag}[@${name}=${xpathLiteral(value)}]`, `attr:${name}`, score);
       push(`//${tag}[contains(@${name},${xpathLiteral(value)})]`, `contains:${name}`, 28);
     }
 
-    const cls = usableValue(attr(el, "class"));
+    const cls = options.noAttributes || prefs.excluded.has("class") ? "" : usableValue(attr(el, "class"));
     if (cls) {
       const first = cls.split(/\s+/).filter(Boolean).slice(0, 2);
       for (const one of first) {
-        push(`//${tag}[contains(@class,${xpathLiteral(one)})]`, "class", 30);
+        push(`//${tag}[contains(concat(' ',normalize-space(@class),' '),${xpathLiteral(` ${one} `)})]`, "class", 30);
       }
     }
 
@@ -156,7 +163,7 @@
       }
     }
 
-    const positional = positionalRelative(el);
+    const positional = positionalRelative(el, options);
     push(positional, "positional", 50);
     const optimized = optimize(positional);
     if (optimized !== positional) push(optimized, "optimized", 45);
@@ -165,11 +172,14 @@
     return out.sort((a, b) => a.score - b.score || a.count - b.count || a.xpath.length - b.xpath.length);
   };
 
-  const best = (el) => candidates(el).find((c) => c.count === 1) || candidates(el)[0] || null;
+  const best = (el, options = {}) => {
+    const all = candidates(el, options);
+    return all.find((c) => c.count === 1 && c.selectsTarget) || all.find((c) => c.selectsTarget) || null;
+  };
 
-  const indexed = (el) => {
+  const indexed = (el, options = {}) => {
     if (inShadow(el)) return null;
-    const base = best(el);
+    const base = best(el, options);
     if (!base) return null;
     const nodes = snapshot(base.xpath, el.getRootNode ? el.getRootNode() : document);
     const position = nodes.indexOf(el) + 1;
@@ -180,12 +190,14 @@
 
   const optimize = (xpath) => {
     if (!xpath || !xpath.startsWith("//")) return xpath;
+    const original = snapshot(xpath);
+    if (original.length !== 1) return xpath;
     const body = xpath.slice(2);
     const parts = body.split("/");
     let out = xpath;
     for (let i = 1; i < parts.length - 1; i += 1) {
       const trial = "//" + parts.filter((_, idx) => idx !== i).join("/");
-      if (trial !== xpath && count(trial) === 1) {
+      if (trial !== xpath && snapshot(trial).length === 1 && snapshot(trial)[0] === original[0]) {
         out = trial;
         break;
       }
@@ -249,9 +261,17 @@
     if (!frames.length) return null;
     const parts = frames.map((frame) => {
       const id = usableValue(rawAttr(frame, "id"));
-      if (id) return `//iframe[@id=${xpathLiteral(id)}]`;
+      if (id && !DI.util.attributePreferences().excluded.has("id")) {
+        const candidate = `//iframe[@id=${xpathLiteral(id)}]`;
+        const nodes = snapshot(candidate, frame.ownerDocument);
+        if (nodes.length === 1 && nodes[0] === frame) return candidate;
+      }
       const name = usableValue(rawAttr(frame, "name"));
-      if (name) return `//iframe[@name=${xpathLiteral(name)}]`;
+      if (name && !DI.util.attributePreferences().excluded.has("name")) {
+        const candidate = `//iframe[@name=${xpathLiteral(name)}]`;
+        const nodes = snapshot(candidate, frame.ownerDocument);
+        if (nodes.length === 1 && nodes[0] === frame) return candidate;
+      }
       const abs = absoluteXPath(frame);
       return abs || `//iframe`;
     });

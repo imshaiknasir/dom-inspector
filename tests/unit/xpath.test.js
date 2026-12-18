@@ -243,3 +243,63 @@ test('xpath: attribute candidates preserve declared whitespace', async () => {
     assert.equal(row.hits, true, row.xpath);
   }
 });
+
+test('xpath: mixed SVG siblings and duplicate ids resolve to the target', async () => {
+  const out = await page.evaluate(() => {
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = '<div id="duplicate-anchor"><i></i></div><div id="duplicate-anchor"><svg><rect/><linearGradient/><circle/><circle/></svg></div>';
+    document.body.append(wrapper);
+    const el = wrapper.querySelectorAll('circle')[1];
+    const best = DI.xpath.best(el);
+    const absolute = DI.xpath.absoluteXPath(el);
+    const result = { best: DI.xpath.snapshot(best.xpath)[0] === el && best.count === 1, absolute: DI.xpath.snapshot(absolute)[0] === el && DI.xpath.count(absolute) === 1 };
+    wrapper.remove();
+    return result;
+  });
+  assert.deepEqual(out, { best: true, absolute: true });
+});
+
+test('xpath: preferences include custom attributes and exclude id and class', async () => {
+  const out = await page.evaluate(() => {
+    const el = document.createElement('button');
+    el.id = 'preference-id'; el.className = 'preferred-class';
+    el.setAttribute('data-testid', 'old'); el.setAttribute('data-qa', 'chosen');
+    el.setAttribute('data-extra', 'extra'); document.body.append(el);
+    DI.preferences = { testId: 'data-qa', custom: ['data-extra'], excluded: ['id', 'class', 'data-testid'] };
+    try { return DI.xpath.candidates(el); } finally { delete DI.preferences; el.remove(); }
+  });
+  assert.ok(out.some((c) => c.strategy === 'attr:data-qa' && c.count === 1));
+  assert.ok(out.some((c) => c.strategy === 'attr:data-extra' && c.count === 1));
+  assert.ok(!out.some((c) => /@id|@class|@data-testid/.test(c.xpath)));
+  assert.ok(out.findIndex((c) => c.strategy === 'attr:data-qa') < out.findIndex((c) => c.strategy === 'attr:data-extra'));
+});
+
+test('xpath: attribute-free generation avoids target and ancestor attributes', async () => {
+  const result = await page.evaluate(() => {
+    const parent = document.createElement('section');
+    parent.id = 'ancestor-anchor';
+    parent.innerHTML = '<button id="target-anchor" class="target-class" data-testid="target-test">One</button><button>Two</button>';
+    document.body.append(parent);
+    const el = parent.firstElementChild;
+    try {
+      const rows = DI.xpath.candidates(el, { noAttributes: true });
+      return { rows, best: DI.xpath.best(el, { noAttributes: true }), resolves: rows.every((row) => !row.selectsTarget || DI.xpath.snapshot(row.xpath).includes(el)) };
+    } finally { parent.remove(); }
+  });
+  assert.ok(result.rows.length && result.best);
+  assert.ok(result.resolves);
+  assert.ok(result.rows.every((row) => !row.xpath.includes('@')));
+});
+
+test('xpath: default selectors omit password and hidden input values', async () => {
+  const leaked = await page.evaluate(() => ['password', 'hidden'].some(type => {
+    const input = document.createElement('input');
+    input.type = type;
+    input.setAttribute('value', 'sensitive');
+    document.body.append(input);
+    const found = DI.xpath.candidates(input).some(item => item.xpath.includes('sensitive'));
+    input.remove();
+    return found;
+  }));
+  assert.equal(leaked, false);
+});

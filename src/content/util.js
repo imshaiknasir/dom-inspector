@@ -5,7 +5,16 @@
   const cssEscape = (value) => {
     const s = String(value);
     if (globalThis.CSS && typeof CSS.escape === "function") return CSS.escape(s);
-    return s.replace(/[^a-zA-Z0-9_\u00a0-\uffff-]/g, (ch) => "\\" + ch);
+    return Array.from(s, (ch, i) => {
+      const code = ch.codePointAt(0);
+      if (code === 0) return "\ufffd";
+      if ((code >= 1 && code <= 31) || code === 127 ||
+          (i === 0 && code >= 48 && code <= 57) ||
+          (i === 1 && code >= 48 && code <= 57 && s[0] === "-")) return `\\${code.toString(16)} `;
+      if (i === 0 && ch === "-" && s.length === 1) return "\\-";
+      if (code >= 128 || /[a-zA-Z0-9_-]/.test(ch)) return ch;
+      return "\\" + ch;
+    }).join("");
   };
 
   const xpathLiteral = (value) => {
@@ -60,6 +69,16 @@
     return v == null ? "" : String(v);
   };
 
+  // Restrict configurable names to simple HTML attribute names so selectors remain valid.
+  const attributePreferences = () => {
+    const prefs = DI.preferences || {};
+    const valid = (name) => typeof name === "string" && /^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(name);
+    const excluded = new Set((Array.isArray(prefs.excluded) ? prefs.excluded : []).filter(valid).map((name) => name.toLowerCase()));
+    const custom = (Array.isArray(prefs.custom) ? prefs.custom : []).filter(valid).map((name) => name.toLowerCase());
+    const testId = valid(prefs.testId) ? prefs.testId.toLowerCase() : "data-testid";
+    return { excluded, custom, testId };
+  };
+
   const isSvg = (el) => el.namespaceURI === "http://www.w3.org/2000/svg";
   const isSvgChild = (el) => {
     let node = el;
@@ -90,6 +109,46 @@
     } catch (_) {
       return out;
     }
+    for (const node of root.querySelectorAll("*")) {
+      if (node.shadowRoot) out.push(...deepQueryAll(selector, node.shadowRoot));
+    }
+    return out;
+  };
+
+  // CSS queried from an element must not use ancestors outside that element.
+  // Prefix each top-level selector group and reject functional pseudos whose
+  // inner selectors could otherwise escape the scope via :is(), :not(), etc.
+  const scopedCss = (selector, root = document) => {
+    if (root.nodeType !== 1) {
+      root.querySelectorAll(selector); // Preserve syntax errors for callers.
+      return deepQueryAll(selector, root);
+    }
+    const source = String(selector);
+    const groups = [];
+    let part = "", quote = "", bracket = 0;
+    for (let i = 0; i < source.length; i++) {
+      const ch = source[i];
+      if (ch === "\\") { part += ch + (source[++i] || ""); continue; }
+      if (quote) { part += ch; if (ch === quote) quote = ""; continue; }
+      if (ch === "'" || ch === '"') { quote = ch; part += ch; continue; }
+      if (ch === "/" && source[i + 1] === "*") throw new Error("CSS comments are not supported in scoped selectors");
+      if (ch === "[") bracket++;
+      if (ch === "]") bracket--;
+      if (!bracket && ch === "(") {
+        // Numeric nth selectors are safe and are emitted by the generators.
+        const prefix = part.match(/:nth-(?:last-)?(?:child|of-type)$/i);
+        const suffix = source.slice(i).match(/^\(\s*(?:odd|even|[+-]?\d*n(?:\s*[+-]\s*\d+)?|[+-]?\d+)\s*\)/i);
+        if (!prefix || !suffix) throw new Error("Unsupported functional pseudo-class in scoped selector");
+        part += suffix[0]; i += suffix[0].length - 1; continue;
+      }
+      if (!bracket && ch === ",") { groups.push(part.trim()); part = ""; continue; }
+      part += ch;
+    }
+    groups.push(part.trim());
+    if (groups.some(group => !group)) throw new Error("Invalid scoped selector");
+    const scoped = groups.map(group => /^:scope(?![\w-])/i.test(group) ? group : `:scope ${group}`).join(", ");
+    const out = Array.from(root.querySelectorAll(scoped));
+    if (groups.some(group => /^:scope$/i.test(group))) out.unshift(root);
     for (const node of root.querySelectorAll("*")) {
       if (node.shadowRoot) out.push(...deepQueryAll(selector, node.shadowRoot));
     }
@@ -176,11 +235,13 @@
     directText,
     attr,
     rawAttr,
+    attributePreferences,
     isSvg,
     isSvgChild,
     rootOf,
     countIn,
     deepQueryAll,
+    scopedCss,
     deepEveryElement,
     deepContentElements,
     isInShadow,

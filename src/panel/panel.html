@@ -5,13 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
     <title>DOM Inspector</title>
+    <link rel="stylesheet" href="studio.css" />
     <link rel="stylesheet" href="panel.css" />
   </head>
   <body>
     <div class="di-top">
       <header class="di-header">
         <div class="di-brand">
-          <span class="di-logo" aria-hidden="true">DI</span>
+          <img class="di-logo" alt="" src="../../icons/icon-48.png" />
           <div class="di-brand-text">
             <h1>DOM Inspector</h1>
             <p class="di-sub" id="di-status" role="status" aria-live="polite">Open a page, then pick an element.</p>
@@ -46,6 +47,12 @@
           <option value="other">Other</option>
         </select>
         <div class="tool-buttons">
+          <select id="di-jump" aria-label="Jump to a tool" class="strategy-select">
+            <option value="">Tools…</option><option value="di-preferences">Settings &amp; privacy</option>
+            <option value="di-tester-card">Test locator</option><option value="di-heal-card">Batch healing</option>
+            <option value="di-pom-card">Record page object</option><option value="di-xpath-maintenance-card">Check script</option>
+            <option value="di-studio-card">Test builder &amp; converter</option><option value="di-saved-card">Saved locators</option>
+          </select>
           <button id="di-expand" class="btn small" type="button" title="Expand or collapse every section">Collapse all</button>
           <button id="di-ref-set" class="btn small" type="button" title="Pick a reference element, then pick the target for axes XPath">Axes ref</button>
           <button id="di-copy-all" class="btn small" type="button">Copy all</button>
@@ -56,12 +63,35 @@
     </div>
 
     <main class="di-main">
+      <details class="card prefs" id="di-preferences">
+        <summary>Selector settings &amp; privacy</summary>
+        <form id="di-pref-form" class="section-body studio">
+          <label>Playwright test ID attribute<input name="testId" value="data-testid" required maxlength="64" /></label>
+          <label>Additional CSS and XPath attributes<input name="custom" placeholder="data-qa, automation-id" maxlength="256" /></label>
+          <label>Exclude from CSS and XPath<input name="excluded" placeholder="id, class, name" maxlength="256" /></label>
+          <p class="hint">Use comma-separated attribute names. Avoid fields that contain secrets.</p>
+          <label class="check"><input name="noAttributes" type="checkbox" /> Skip attributes in ranked CSS and XPath (including index XPath)</label>
+          <p class="hint">Frame paths, axes, other formats and element details may still use attributes.</p>
+          <label class="check"><input name="disableSuggestions" type="checkbox" /> Turn off attribute suggestions</label>
+          <label class="check"><input name="hideMenus" type="checkbox" /> Hide DOM Inspector in the page context menu</label>
+          <label>Playwright target<select name="version">
+            <option value="49">1.49+ · ARIA assertions</option><option value="27">1.27–1.48 · getBy methods</option>
+            <option value="17">1.17–1.26 · frameLocator</option><option value="16">1.14–1.16 · locator</option>
+          </select></label>
+          <label>Playwright JavaScript quotes<select name="quote"><option value="single">Single</option><option value="double">Double</option></select></label>
+          <label>Panel text size<select name="size"><option value="100">Default</option><option value="115">Large</option><option value="130">Extra large</option></select></label>
+          <label class="check"><input name="history" type="checkbox" /> Keep up to 12 recent picks per browser session</label>
+          <p class="hint">This preference stays on until disabled. History spans tabs. Locator text can include secrets even after URL filtering. The latest pick and full URL are cached per tab even with history off.</p>
+          <div><button class="btn primary" type="submit">Apply to future picks</button>
+          <button class="btn" type="button" id="di-clear-history">Clear history</button></div>
+          <p class="hint" role="status" id="di-pref-status"></p>
+        </form>
+      </details>
       <section class="card empty" id="di-empty">
         <div class="empty-mark" aria-hidden="true">DI</div>
         <h2>Pick an element to begin</h2>
         <p class="lede">
-          Click <strong>Pick element</strong>, hover the page, then click a node. Every locator is verified
-          against the live DOM with a match count.
+          Click <strong>Pick element</strong>, hover the page, then click a node. Review match counts in the live DOM. Closed shadow roots expose only their host.
         </p>
         <ul class="tips">
           <li><span class="tip-key">Esc</span> cancels picking or clears highlights.</li>
@@ -83,6 +113,22 @@
           <button class="btn small subtle" id="di-info-copy" type="button" title="Copy element summary">Copy summary</button>
         </div>
         <div class="section-body" id="di-info-body">
+          <p class="boundary" id="di-boundary-warning" role="status" hidden></p>
+          <details class="insight">
+            <summary>How match counts work</summary>
+            <p class="hint">CSS and XPath use the selected root. Playwright counts estimate the current frame. Auto CSS checks the top document and open roots first, then same-origin frames if nothing matches. Hidden copies count too.</p>
+          </details>
+          <details class="insight">
+            <summary>HTML excerpt &amp; ARIA snapshot</summary>
+            <p class="hint">Limited, redacted HTML excerpt. Review for sensitive text before sharing.</p>
+            <textarea id="di-html" rows="3" aria-label="Selected HTML excerpt" readonly></textarea>
+            <button class="btn small" type="button" id="di-html-copy">Copy HTML</button>
+            <p class="hint">Estimated roles, names and selected positive states. Check against the browser accessibility tree before using this assertion.</p>
+            <textarea id="di-yaml" rows="4" aria-label="ARIA snapshot YAML" readonly></textarea>
+            <button class="btn small" type="button" id="di-yaml-copy">Copy YAML</button>
+            <textarea id="di-assertion" rows="4" aria-label="Playwright ARIA assertion" readonly></textarea>
+            <button class="btn small" type="button" id="di-assertion-copy">Copy assertion</button>
+          </details>
           <dl class="kv" id="di-info"></dl>
           <div id="di-context" class="context"></div>
           <div id="di-paths" class="paths" hidden></div>
@@ -100,9 +146,10 @@
             <h2>CSS</h2>
           </button>
           <span class="section-meta" id="di-css-meta"></span>
-          <button class="btn small subtle" id="di-css-copy" type="button" title="Copy all visible CSS locators">Copy</button>
+          <button class="btn small subtle" id="di-css-copy" type="button" title="Copy all visible CSS locators">Copy group</button>
         </div>
         <div class="section-body" id="di-css-body">
+          <p class="hint">Recommended marks a unique candidate in the selected element’s scope when picked. Retest after the page changes.</p>
           <div id="di-css" class="rows"></div>
         </div>
       </section>
@@ -114,9 +161,10 @@
             <h2>XPath</h2>
           </button>
           <span class="section-meta" id="di-xpath-meta"></span>
-          <button class="btn small subtle" id="di-xpath-copy" type="button" title="Copy all visible XPath locators">Copy</button>
+          <button class="btn small subtle" id="di-xpath-copy" type="button" title="Copy all visible XPath locators">Copy group</button>
         </div>
         <div class="section-body" id="di-xpath-body">
+          <p class="hint">Recommended marks a unique candidate in the selected element’s scope when picked. Retest after the page changes.</p>
           <div id="di-xpath" class="rows"></div>
         </div>
       </section>
@@ -131,7 +179,7 @@
           <div class="pw-controls">
             <span class="pill accent" id="di-ref-chip" hidden></span>
             <button class="btn small subtle" id="di-ref-clear" type="button" title="Forget the axes reference element">Clear ref</button>
-            <button class="btn small subtle" id="di-axes-copy" type="button" title="Copy all visible axes XPath locators">Copy</button>
+            <button class="btn small subtle" id="di-axes-copy" type="button" title="Copy all visible axes XPath locators">Copy group</button>
           </div>
         </div>
         <div class="section-body" id="di-axes-body">
@@ -157,10 +205,11 @@
               <input id="di-await" type="checkbox" />
               <span>await</span>
             </label>
-            <button class="btn small subtle" id="di-pw-copy" type="button" title="Copy all visible Playwright locators">Copy</button>
+            <button class="btn small subtle" id="di-pw-copy" type="button" title="Copy all visible Playwright locators">Copy group</button>
           </div>
         </div>
         <div class="section-body" id="di-pw-body">
+          <p class="hint">Recommended marks a unique candidate in the selected element’s scope when picked. Retest after the page changes.</p>
           <div class="section-meta wrap" id="di-pw-meta"></div>
           <div id="di-pw" class="rows"></div>
         </div>
@@ -173,7 +222,7 @@
             <h2>Selenium</h2>
           </button>
           <span class="section-meta" id="di-selenium-meta"></span>
-          <button class="btn small subtle" id="di-selenium-copy" type="button" title="Copy all visible Selenium values">Copy</button>
+          <button class="btn small subtle" id="di-selenium-copy" type="button" title="Copy all visible Selenium values">Copy group</button>
         </div>
         <div class="section-body" id="di-selenium-body">
           <div id="di-selenium" class="rows"></div>
@@ -187,7 +236,7 @@
             <h2>Cypress &middot; JS &middot; jQuery</h2>
           </button>
           <span class="section-meta" id="di-formats-meta"></span>
-          <button class="btn small subtle" id="di-formats-copy" type="button" title="Copy all visible snippets">Copy</button>
+          <button class="btn small subtle" id="di-formats-copy" type="button" title="Copy all visible snippets">Copy group</button>
         </div>
         <div class="section-body" id="di-formats-body">
           <div id="di-formats" class="rows"></div>
@@ -246,21 +295,40 @@
               <option value="xpath">XPath</option>
               <option value="playwright">Playwright</option>
             </select>
-            <input id="di-input" type="text" spellcheck="false" autocomplete="off" placeholder="Paste CSS, XPath or page.getBy…" aria-label="Locator value" />
+            <div class="locator-editor">
+              <input id="di-input" role="combobox" aria-expanded="false" aria-controls="di-suggestions" aria-autocomplete="list" type="text" spellcheck="false" autocomplete="off" placeholder="Paste CSS, XPath or page.getBy…" aria-label="Locator value" />
+              <div id="di-suggestions" role="listbox" aria-label="Attributes of the selected element" hidden></div>
+            </div>
             <button id="di-test" class="btn primary" type="button">Test &amp; highlight</button>
             <button id="di-fix" class="btn" type="button" title="Repair this locator using the page repair engine">Fix</button>
             <button id="di-clear" class="btn" type="button">Clear</button>
           </div>
+          <label class="check frame-scope"><input id="di-all-frames" type="checkbox" /> Count all same-origin frames in tester (CSS and XPath only)</label>
+          <button id="di-watch" class="btn small" type="button" aria-pressed="false" aria-describedby="di-watch-help">Watch for 15 seconds</button>
+          <span id="di-watch-help" class="hint">Samples counts and estimated visibility at least 500 ms apart. Reports observed count changes; brief changes can be missed.</span>
+          <p class="hint" id="di-watch-result" role="status"></p>
+          <div id="di-match-nav" hidden>
+            <button class="btn small" type="button" id="di-prev-match">Previous match</button>
+            <button class="btn small" type="button" id="di-next-match">Next match</button>
+            <span class="hint">Scroll only. Actions still require one match.</span>
+          </div>
           <p id="di-result" class="result" role="status" aria-live="polite">No locator tested yet.</p>
 
+          <details class="studio">
+            <summary>XPath tools</summary>
+            <label>Exact element text (ignore ASCII case)<input id="di-fold-text" autocomplete="off" maxlength="512" /></label>
+            <button class="btn small" type="button" id="di-fold">Replace tester with XPath</button>
+            <button class="btn small" type="button" id="di-stability">Review tester XPath</button>
+            <p class="hint" role="status" id="di-advice"></p>
+          </details>
           <div class="action-row">
             <span class="action-label">Run on page</span>
-            <button id="di-click" class="btn small" type="button" title="Click the first matching element">Click</button>
-            <button id="di-hover" class="btn small" type="button" title="Hover the first matching element">Hover</button>
-            <button id="di-type-action" class="btn small" type="button" title="Focus and type into the first matching field">Type</button>
-            <input id="di-type-text" class="type-text" type="text" placeholder="Text to type" aria-label="Text to type" />
+            <button id="di-click" class="btn small" type="button" title="Click the only matching element">Click</button>
+            <button id="di-hover" class="btn small" type="button" title="Hover the only matching element">Hover</button>
+            <button id="di-type-action" class="btn small" type="button" title="Focus and type into the only matching field">Type</button>
+            <input id="di-type-text" autocomplete="off" class="type-text" type="text" placeholder="Text to type" aria-label="Text to type" />
           </div>
-          <p class="hint">Live counts run as you type. Actions search the page, open shadow roots and same-origin frames.</p>
+          <p class="hint">After a pick, type <code>//*[@</code> or <code>[</code> for attribute suggestions. Use arrow keys and Enter to choose, or Esc to dismiss.</p>
         </div>
       </section>
 
@@ -284,8 +352,9 @@
         </div>
         <div class="section-body" id="di-heal-body">
           <p class="hint">
-            Paste one CSS, XPath or Playwright locator per line. Check each against the page, flag broken
-            selectors, and suggest verified fixes with the repair engine.
+            Paste CSS, XPath, Playwright locators or Selenium XPath calls, one per line. Check for broken
+            selectors. CSS and XPath include accessible same-origin frames. Fixes check one proposed node.
+            For multiple matches the first is the starting point. Confirm it is the element you intended.
           </p>
           <textarea id="di-heal-input" class="heal-input" rows="5" spellcheck="false"
             aria-label="Selectors to verify" placeholder="//button[@id='save']&#10;#checkout > .pay&#10;page.getByRole('button', { name: 'Save' })"></textarea>
@@ -316,20 +385,129 @@
           <input id="di-saved-import-file" type="file" accept=".json,.csv,application/json,text/csv" hidden />
           <input id="di-saved-filter" class="saved-filter" type="search" placeholder="Filter saved locators…" aria-label="Filter saved locators" hidden />
           <div id="di-saved" class="rows saved-rows"></div>
-          <p class="hint" id="di-saved-empty">Use the star on any locator to keep it here. Saved locators are stored locally and survive panel reloads.</p>
+          <p class="hint" id="di-saved-empty">Use the star on any locator to keep it here. Saved locators and full page URLs stay on this device until removed and are included in JSON and CSV exports.</p>
+        </div>
+      </section>
+
+      <section class="card tool-card" id="di-pom-card" data-section="di-pom-card">
+        <div class="section-head">
+          <button class="section-toggle" type="button" aria-expanded="true" aria-controls="di-pom-body">
+            <span class="chev" aria-hidden="true"></span>
+            <h2>Page object recorder</h2>
+          </button>
+          <span class="section-meta" id="di-pom-count" role="status"></span>
+        </div>
+        <div class="section-body studio" id="di-pom-body">
+          <p class="hint">Start recording, then pick elements. Enable Continuous for several picks in a row. Navigation stops recording.</p>
+          <div><button class="btn small" type="button" id="di-pom-record" aria-pressed="false">Start recording</button>
+            <button class="btn small" type="button" id="di-pom-add">Add current selection</button>
+            <button class="btn small" type="button" id="di-pom-scan">Scan page</button>
+            <button class="btn small" type="button" id="di-pom-clear">Clear</button></div>
+          <label><input type="checkbox" id="di-pom-deep"> Include open shadow roots and same-origin frames</label>
+          <p class="hint">Scan checks the first 100 controls for visible, unique matches. Nested mode checks up to 20 frames and prefers simple IDs. Clear before changing modes. Recheck after layout changes.</p>
+          <p class="hint" id="di-pom-scan-status" role="status"></p>
+          <div class="pom-scroll" id="di-pom-table" hidden>
+            <table aria-label="Recorded page object fields">
+              <thead><tr><th scope="col">Name</th><th scope="col">Playwright locator</th><th scope="col">Edit</th></tr></thead>
+              <tbody id="di-pom-rows"></tbody>
+            </table>
+          </div>
+          <label>Class name <input id="di-pom-class" type="text" value="PageObjects" spellcheck="false" aria-describedby="di-pom-class-status" /></label>
+          <span id="di-pom-class-status" role="status"></span>
+          <label>Language <select id="di-pom-language"><option value="javascript">JavaScript</option><option value="typescript">TypeScript</option></select></label>
+          <textarea id="di-pom-output" rows="7" readonly aria-label="Generated page object"></textarea>
+          <div><button class="btn small" type="button" id="di-pom-copy">Copy</button>
+            <button class="btn small" type="button" id="di-pom-export">Export code</button>
+            <button class="btn small" type="button" id="di-pom-export-csv">Export CSV</button>
+            <button class="btn small" type="button" id="di-pom-export-xlsx">Export XLSX</button></div>
+        </div>
+      </section>
+
+      <section class="card tool-card" id="di-xpath-maintenance-card" data-section="di-xpath-maintenance-card">
+        <div class="section-head">
+          <button class="section-toggle" type="button" aria-expanded="true" aria-controls="di-xpath-maintenance-body">
+            <span class="chev" aria-hidden="true"></span>
+            <h2>Bulk XPath maintenance</h2>
+          </button>
+        </div>
+        <div class="section-body studio" id="di-xpath-maintenance-body">
+          <p class="hint">Check up to 500 distinct quoted XPath expressions across same-origin documents. Review comments and dynamic code manually.</p>
+          <textarea id="di-xpath-script" rows="6" aria-label="Script containing XPath expressions"></textarea>
+          <button class="btn small" type="button" id="di-xpath-check">Extract and check</button>
+          <div id="di-xpath-results" class="rows" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <section class="card tool-card" id="di-studio-card" data-section="di-studio-card">
+        <div class="section-head">
+          <button class="section-toggle" type="button" aria-expanded="true" aria-controls="di-studio-body">
+            <span class="chev" aria-hidden="true"></span>
+            <h2>Test builder &amp; converter</h2>
+          </button>
+        </div>
+        <div class="section-body studio" id="di-studio-body">
+          <label>Locator <input id="studio-locator" type="text" placeholder="CSS, XPath, or page.getByRole(…)" /></label>
+          <button type="button" id="studio-current" class="btn small subtle">Use current selection</button>
+          <label>Locator type <select id="studio-type">
+            <option value="css">CSS</option>
+            <option value="xpath">XPath</option>
+            <option value="playwright">Playwright</option>
+            <option value="selenium">Selenium By</option>
+          </select></label>
+          <p class="hint">For Selenium, enter By.id("save") or driver.findElement(By.xpath("//h1")). Python driver.find_element(By.ID, "save") also works. Link text uses the accessible name, which an ARIA label can change.</p>
+          <div><button type="button" id="studio-convert" class="btn small subtle">Convert Selenium locator</button>
+            <button type="button" id="studio-copy-converted" class="btn small subtle">Copy converted locator</button></div>
+          <label>Converted Playwright locator <textarea id="studio-converted" rows="2" readonly></textarea></label>
+          <label>Batch locators, one per line <textarea id="studio-batch" rows="4" placeholder="By.id(&quot;save&quot;)"></textarea></label>
+          <button type="button" id="studio-batch-convert" class="btn small subtle">Convert and validate batch</button>
+          <button type="button" id="studio-batch-copy" class="btn small subtle">Copy converted batch</button>
+          <p class="hint">Copy includes converted rows; invalid rows are omitted. Maximum 200 lines.</p>
+          <ol id="studio-batch-results" aria-live="polite"></ol>
+          <label>Step <select id="studio-action">
+            <option value="click">Click</option>
+            <option value="fill">Fill</option>
+            <option value="press">Press key</option>
+            <option value="hover">Hover</option>
+            <option value="check">Check</option>
+            <option value="uncheck">Uncheck</option>
+            <option value="select">Select option</option>
+            <option value="visible">Assert visible</option>
+            <option value="hidden">Assert hidden</option>
+            <option value="text">Assert text</option>
+            <option value="value">Assert value</option>
+            <option value="checked">Assert checked</option>
+            <option value="enabled">Assert enabled</option>
+            <option value="count">Assert count</option>
+          </select></label>
+          <label>Value <input id="studio-value" type="text" placeholder="Text, key, option, or count" /></label>
+          <button type="button" id="studio-add" class="btn small">Add step</button>
+          <ol id="studio-steps"></ol>
+          <label>Output <select id="studio-output">
+            <option value="playwright">Playwright test (JavaScript)</option>
+            <option value="selenium">Selenium test (JavaScript)</option>
+          </select></label>
+          <textarea id="studio-code" rows="12" readonly aria-label="Generated test"></textarea>
+          <div><button type="button" id="studio-copy" class="btn small">Copy test</button>
+            <button type="button" id="studio-clear" class="btn small subtle">Clear steps</button></div>
+          <p id="studio-status" class="hint" role="status" aria-live="polite"></p>
         </div>
       </section>
     </main>
 
     <footer class="di-footer">
       <span>Local only &middot; no ads, accounts or remote code</span>
-      <span class="footer-right">v1.0.0 &middot; <kbd>Esc</kbd> clears</span>
+      <span class="footer-right">v1.1.0 &middot; <kbd>Esc</kbd> clears</span>
     </footer>
 
     <div id="di-toast" class="toast" role="status" aria-live="polite" hidden></div>
 
     <script src="panel-converters.js"></script>
     <script src="panel-actions.js"></script>
+    <script src="studio.js"></script>
+    <script src="maintenance.js"></script>
+    <script src="autocomplete.js"></script>
+    <script src="preferences.js"></script>
+    <script src="../pick-summary.js"></script>
     <script src="panel.js"></script>
   </body>
 </html>

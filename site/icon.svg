@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="title">
+  <title id="title">DOM Inspector — the pointer completes the selection frame</title>
+  <rect width="128" height="128" rx="26" fill="#122136"/>
+  <!-- Three brackets on an eight-unit grid. The pointer takes the fourth corner. -->
+  <path fill="#65E4CB" d="M16 48V24Q16 16 24 16H48V32H32V48Z
+    M80 16H104Q112 16 112 24V48H96V32H80Z
+    M16 80H32V96H48V112H24Q16 112 16 104Z"/>
+  <path fill="#FF8448" d="M42 42L108 64L84 74L112 102L102 112L74 84L64 108Z"/>
+</svg>

@@ -22,11 +22,14 @@ const collectErrors = (page, label, sink) => {
 
 let context;
 let server;
+let crossOriginServer;
+let crossOriginURL;
 let baseURL;
 let userDataDir;
 let extensionId;
 let extensionPage;
 let fixturePage;
+let fixtureTabId;
 const errors = [];
 
 const waitFor = async (fn, timeout = 5000, interval = 100) => {
@@ -40,16 +43,20 @@ const waitFor = async (fn, timeout = 5000, interval = 100) => {
   return last;
 };
 
-const sendToFixture = (message, options) => extensionPage.evaluate(async ({ url, message, options }) => {
-  const tabs = await chrome.tabs.query({});
-  const tab = tabs.find((candidate) => candidate.url && candidate.url.startsWith(url));
-  if (!tab) return { error: 'fixture tab not found' };
+// A second test tab can share the same URL prefix. Always address A by ID.
+const sendToFixture = (message, options) => extensionPage.evaluate(async ({ tabId, message, options }) => {
   try {
-    return await chrome.tabs.sendMessage(tab.id, message, options);
+    return await chrome.tabs.sendMessage(tabId, message, options);
   } catch (error) {
     return { error: error.message };
   }
-}, { url: baseURL, message, options });
+}, { tabId: fixtureTabId, message, options });
+
+const fixtureLastPayload = () => extensionPage.evaluate(async (tabId) => {
+  const key = `di:lastPick:${tabId}`;
+  const data = await chrome.storage.session.get(key);
+  return data[key]?.payload || null;
+}, fixtureTabId);
 
 const startPicking = async () => {
   await fixturePage.bringToFront();
@@ -92,10 +99,12 @@ const startHealingExample = async () => {
 
 /** Ask for verified fixes and wait for every healing row to settle. */
 const applyHealingFix = async () => {
+  await expect(extensionPage.locator('#di-heal-fix')).toBeEnabled({ timeout: 15000 });
   await extensionPage.evaluate(() => document.getElementById('di-heal-fix').click());
-  await expect.poll(() => extensionPage.evaluate(() =>
-    [...document.querySelectorAll('#di-heal-results .heal-row')].every((row) => !/status-(pending|checking)/.test(row.className))
-  ), { timeout: 15000 }).toBe(true);
+  // The operation marks the panel busy before awaiting the page URL, but does
+  // not mark its first row checking until afterwards. Waiting on rows alone
+  // can therefore return before verification has started.
+  await expect(extensionPage.locator('#di-heal-input')).toBeEnabled({ timeout: 15000 });
 };
 
 test.beforeAll(async () => {
@@ -111,18 +120,25 @@ test.beforeAll(async () => {
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   baseURL = `http://127.0.0.1:${server.address().port}/`;
+  crossOriginServer = http.createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    response.end('<!doctype html><button id="cross-target" onclick="window.crossClicks++">Cross origin</button><script>window.crossClicks = 0;</script>');
+  });
+  await new Promise((resolve) => crossOriginServer.listen(0, '127.0.0.1', resolve));
+  crossOriginURL = `http://127.0.0.1:${crossOriginServer.address().port}/`;
+
 
   userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dom-inspector-e2e-'));
   context = await chromium.launchPersistentContext(userDataDir, {
     channel: 'chromium',
     headless: true,
+    chromiumSandbox: true,
     timeout: 30000,
     args: [
       `--disable-extensions-except=${ROOT}`,
       `--load-extension=${ROOT}`,
       '--no-first-run',
       '--no-default-browser-check',
-      '--no-sandbox',
       '--disable-dev-shm-usage'
     ]
   });
@@ -142,11 +158,17 @@ test.beforeAll(async () => {
   collectErrors(fixturePage, 'fixture', errors);
   await fixturePage.goto(baseURL);
   await fixturePage.waitForLoadState('domcontentloaded');
+  fixtureTabId = await extensionPage.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.url === url)?.id;
+  }, baseURL);
+  expect(fixtureTabId).toBeDefined();
 });
 
 test.afterAll(async () => {
   if (context) await context.close().catch(() => {});
   if (server) await new Promise((resolve) => server.close(resolve));
+  if (crossOriginServer) await new Promise((resolve) => crossOriginServer.close(resolve));
   if (userDataDir) fs.rmSync(userDataDir, { recursive: true, force: true });
 });
 
@@ -207,8 +229,11 @@ test('toolbar popup renders the last picked locators', async () => {
     xpath: { best: { xpath: "//*[@id='save']", count: 1, strategy: 'id' }, absolute: '/html/body[1]/button[1]' },
     playwright: [{ selector: "page.getByTestId('save-btn')", count: 1, type: 'getByTestId' }]
   };
-  await popup.evaluate((value) => chrome.storage.session.set({ 'di:lastPick': value }), payload);
-  await popup.reload();
+  await popup.evaluate(async (value) => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    await chrome.storage.session.set({ [`di:lastPick:${tab.id}`]: { payload: value, url: tab.url } });
+  }, payload);
+  await popup.locator('#pop-refresh').click();
 
   await expect(popup.locator('#pop-last-card')).toBeVisible();
   await expect(popup.locator('#pop-status')).toContainText('Last pick: button#save');
@@ -250,18 +275,12 @@ test('toolbar popup renders the last picked locators', async () => {
   await expect(popup.locator('#pop-saved-rows')).toContainText('#saved-4');
 
   const history = [
-    { at: 20, url: 'https://Old.Example/Path', css: '#old-save', cssCount: 1, element: { tag: 'button', id: 'old-save' } },
-    { at: 10, url: 'https://older.example/', xpath: '//div[@id="old"]', xpathCount: 2, element: { tag: 'div', id: 'old' } },
-    {
-      at: 30, url: 'https://example.test/', css: '#save', xpath: "//*[@id='save']",
-      playwright: "page.getByTestId('save-btn')", cssCount: 1, element: { tag: 'button', id: 'dedupe-exact' }
-    },
-    {
-      at: 29, url: 'https://example.test/', css: '#save', xpath: "//*[@id='save']",
-      playwright: "page.getByRole('button')", cssCount: 1, element: { tag: 'button', id: 'dedupe-near' }
-    }
+    { at: 20, type: 'css', value: '#old-save', count: 1 },
+    { at: 10, type: 'xpath', value: '//div[@id="old"]', count: 2 },
+    { at: 30, type: 'css', value: '#save', count: 1 },
+    { at: 29, type: 'playwright', value: "page.getByRole('button')", count: 1 }
   ];
-  await popup.evaluate((entries) => chrome.storage.local.set({ 'di:panel:history': entries }), history);
+  await popup.evaluate((entries) => chrome.storage.session.set({ 'di:panel:history': entries }), history);
   await popup.locator('#pop-refresh').click();
   await expect(popup.locator('#pop-history-card')).toBeVisible();
   await expect(popup.locator('#pop-history-meta')).toHaveText('4');
@@ -269,17 +288,16 @@ test('toolbar popup renders the last picked locators', async () => {
   const historyTexts = await popup.evaluate(() =>
     [...document.querySelectorAll('#pop-history-rows .loc-row')].map((row) => row.textContent)
   );
-  expect(historyTexts.filter((text) => text.includes('https://example.test/')).length).toBe(1);
+  expect(historyTexts.every((text) => !text.includes('https://'))).toBe(true);
   await expect(popup.locator('#pop-history-rows')).toContainText('#old-save');
   await expect(popup.locator('#pop-history-rows')).toContainText('//div[@id="old"]');
-  await expect(popup.locator('#pop-history-rows')).toContainText('https://Old.Example/Path');
   await popup.locator('#pop-history-clear').click();
   await expect.poll(() => popup.evaluate(() =>
     document.getElementById('pop-history-card').hidden
   ), { timeout: 5000 }).toBe(true);
   expect(await popup.locator('#pop-history-rows .loc-row').count()).toBe(0);
   await expect(popup.locator('#pop-status')).toContainText('Pick history cleared');
-  expect(await popup.evaluate(() => chrome.storage.local.get('di:panel:history'))).toEqual({});
+  expect(await popup.evaluate(() => chrome.storage.session.get('di:panel:history'))).toEqual({});
   const keptSaved = await popup.evaluate(async () => {
     const data = await chrome.storage.local.get('di:panel:saved');
     return data['di:panel:saved'].length;
@@ -293,13 +311,17 @@ test('toolbar popup renders the last picked locators', async () => {
     xpath: { best: { xpath: "//*[@id='link']", count: 1, strategy: 'id' } },
     playwright: [{ selector: "page.getByText('Read the docs')", count: 1, type: 'getByText' }]
   };
-  await popup.evaluate((value) => chrome.storage.session.set({ 'di:lastPick': value }), linkPayload);
+  await popup.evaluate(async (value) => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    await chrome.storage.session.set({ [`di:lastPick:${tab.id}`]: { payload: value, url: tab.url } });
+  }, linkPayload);
   await popup.keyboard.press('r');
   await expect(popup.locator('#pop-status')).toContainText('Last pick: a#link');
   await expect(popup.locator('#pop-last-rows')).toContainText('#link');
 
   await popup.evaluate(async () => {
-    await chrome.storage.session.remove('di:lastPick');
+    const all = await chrome.storage.session.get(null);
+    await chrome.storage.session.remove(Object.keys(all).filter((key) => key.startsWith('di:lastPick')));
     await chrome.storage.local.remove('di:panel:saved');
   });
   await popup.reload();
@@ -322,15 +344,13 @@ test('popup history expands past four rows and collapses again', async () => {
 
   const history = Array.from({ length: 6 }, (_, index) => ({
     at: 600 - index,
-    url: `https://example.test/page-${index}`,
-    css: `#recent-${index}`,
-    cssCount: 1,
-    element: { tag: 'button', id: `recent-${index}` }
+    type: 'css', value: `#recent-${index}`, count: 1
   }));
   await popup.evaluate(async (entries) => {
-    await chrome.storage.session.remove('di:lastPick');
-    await chrome.storage.session.remove('di:panel:saved');
-    await chrome.storage.local.set({ 'di:panel:history': entries });
+    const all = await chrome.storage.session.get(null);
+    await chrome.storage.session.remove(Object.keys(all).filter((key) => key.startsWith('di:lastPick')));
+    await chrome.storage.local.remove('di:panel:saved');
+    await chrome.storage.session.set({ 'di:panel:history': entries });
   }, history);
   await popup.reload();
 
@@ -354,7 +374,7 @@ test('popup history expands past four rows and collapses again', async () => {
   await expect(popup.locator('#pop-history-rows .loc-row')).toHaveCount(4);
   await expect(popup.locator('#pop-history-more')).toHaveAttribute('aria-expanded', 'false');
 
-  await popup.evaluate(() => chrome.storage.local.remove('di:panel:history'));
+  await popup.evaluate(() => chrome.storage.session.remove('di:panel:history'));
   await popup.close();
 });
 
@@ -445,10 +465,7 @@ test('picker generates verified CSS, XPath, Playwright and Selenium locators', a
   await startPicking();
   await clickElement(fixturePage.locator('#save'));
 
-  const payload = await waitFor(() => extensionPage.evaluate(async () => {
-    const stored = await chrome.storage.session.get('di:lastPick');
-    return stored['di:lastPick'] || null;
-  }), 10000);
+  const payload = await waitFor(fixtureLastPayload, 10000);
   expect(payload).toBeTruthy();
   expect(payload.url).toBe(baseURL);
   expect(payload.element).toMatchObject({ tag: 'button', id: 'save' });
@@ -474,7 +491,8 @@ test('picker generates verified CSS, XPath, Playwright and Selenium locators', a
   const validated = await sendToFixture({ type: 'DI_TEST', locatorType: 'css', value: payload.css.best.selector, highlight: true }, { frameId: 0 });
   expect(validated).toMatchObject({ ok: true, type: 'css', count: 1 });
 
-  const restored = await extensionPage.evaluate(() => chrome.runtime.sendMessage({ type: 'DI_GET_LAST' }));
+  const restored = await extensionPage.evaluate((tabId) =>
+    chrome.runtime.sendMessage({ type: 'DI_GET_LAST', tabId }), fixtureTabId);
   expect(restored).toMatchObject({ ok: true });
   expect(restored.payload.css.best.selector).toBe(payload.css.best.selector);
 
@@ -485,15 +503,15 @@ test('panel shows a locator diff between two picks on the same page', async () =
   await startPicking();
   await clickElement(fixturePage.locator('#save'));
   await waitFor(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    return stored['di:lastPick'] && stored['di:lastPick'].element.id === 'save';
+    const value = await fixtureLastPayload();
+    return value && value.element.id === 'save';
   }, 10000);
 
   await startPicking();
   await clickElement(fixturePage.locator('#email'));
   await waitFor(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    return stored['di:lastPick'] && stored['di:lastPick'].element.id === 'email';
+    const value = await fixtureLastPayload();
+    return value && value.element.id === 'email';
   }, 10000);
 
   await expect.poll(() => extensionPage.evaluate(() =>
@@ -510,8 +528,8 @@ test('panel hides the diff when the top page changes', async () => {
   await startPicking();
   await clickElement(fixturePage.locator('#save'));
   await waitFor(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    return stored['di:lastPick'] && stored['di:lastPick'].element.id === 'save';
+    const value = await fixtureLastPayload();
+    return value && value.element.id === 'save';
   }, 10000);
 
   await extensionPage.evaluate(() => {
@@ -532,8 +550,8 @@ test('panel hides the diff when the top page changes', async () => {
   await startPicking();
   await clickElement(fixturePage.locator('#email'));
   await waitFor(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    return stored['di:lastPick'] && stored['di:lastPick'].element.id === 'email';
+    const value = await fixtureLastPayload();
+    return value && value.element.id === 'email';
   }, 10000);
 
   await expect.poll(() => extensionPage.evaluate(() =>
@@ -552,8 +570,8 @@ test('panel filters rows and exports picked locators as JSON', async () => {
   await startPicking();
   await clickElement(fixturePage.locator('#save'));
   await waitFor(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    return stored['di:lastPick'] && stored['di:lastPick'].element.id === 'save';
+    const value = await fixtureLastPayload();
+    return value && value.element.id === 'save';
   }, 10000);
   await expect(extensionPage.locator('#di-css code').first()).toContainText('#save');
   await extensionPage.evaluate(() => {
@@ -589,8 +607,8 @@ test('panel filters locators by strategy', async () => {
   await startPicking();
   await clickElement(fixturePage.locator('#save'));
   await waitFor(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    return stored['di:lastPick'] && stored['di:lastPick'].element.id === 'save';
+    const value = await fixtureLastPayload();
+    return value && value.element.id === 'save';
   }, 10000);
   await expect(extensionPage.locator('#di-css code').first()).toContainText('#save');
 
@@ -644,7 +662,7 @@ test('panel live tester badges valid and invalid locators as you type', async ()
   await expect.poll(() => extensionPage.evaluate(() => {
     const badge = document.getElementById('di-live-badge');
     return badge.hidden ? '' : badge.textContent;
-  }), { timeout: 8000 }).toBe('invalid');
+  }), { timeout: 8000 }).toBe('0 matches');
 
   await extensionPage.evaluate(() => {
     const input = document.getElementById('di-input');
@@ -661,8 +679,8 @@ test('panel driver template substitutes the picked CSS and XPath values', async 
   await startPicking();
   await clickElement(fixturePage.locator('#save'));
   await waitFor(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    return stored['di:lastPick'] && stored['di:lastPick'].element.id === 'save';
+    const value = await fixtureLastPayload();
+    return value && value.element.id === 'save';
   }, 10000);
 
   await extensionPage.evaluate(() => {
@@ -690,8 +708,7 @@ test('picker reports shadow DOM and refuses shadow XPath', async () => {
   await clickElement(fixturePage.locator('#shadowbtn'));
 
   const payload = await waitFor(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    const value = stored['di:lastPick'];
+    const value = await fixtureLastPayload();
     return value && value.element.id === 'shadowbtn' ? value : null;
   }, 10000);
   expect(payload).toBeTruthy();
@@ -704,6 +721,12 @@ test('picker reports shadow DOM and refuses shadow XPath', async () => {
 });
 
 test('picker reports iframe depth and Playwright frameLocator', async () => {
+  await extensionPage.evaluate(() => {
+    const form = document.getElementById('di-pref-form');
+    form.elements.history.checked = true;
+    form.requestSubmit();
+  });
+  await expect.poll(async () => (await extensionPage.evaluate(() => chrome.storage.local.get('di:preferences')))['di:preferences']?.sessionHistory).toBe(true);
   const frame = fixturePage.frames().find((candidate) => candidate !== fixturePage.mainFrame() && candidate.url() !== 'about:blank');
   expect(frame).toBeTruthy();
   const inner = frame.locator('#inner');
@@ -712,8 +735,7 @@ test('picker reports iframe depth and Playwright frameLocator', async () => {
   await clickElement(inner);
 
   const payload = await waitFor(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    const value = stored['di:lastPick'];
+    const value = await fixtureLastPayload();
     return value && value.element.id === 'inner' ? value : null;
   }, 10000);
   expect(payload).toBeTruthy();
@@ -725,10 +747,17 @@ test('picker reports iframe depth and Playwright frameLocator', async () => {
   ), { timeout: 5000 }).toContain(baseURL);
 
   await expect.poll(async () => extensionPage.evaluate(async () => {
-    const data = await chrome.storage.local.get('di:panel:history');
-    return (data['di:panel:history'] || [])[0] ? data['di:panel:history'][0].url : '';
-  }), { timeout: 5000 }).toBe(baseURL);
-  await extensionPage.evaluate(() => chrome.storage.local.remove('di:panel:history'));
+    const data = await chrome.storage.session.get('di:panel:history');
+    return (data['di:panel:history'] || []).length;
+  }), { timeout: 5000 }).toBeGreaterThan(0);
+  const historyEntry = await extensionPage.evaluate(async () => (await chrome.storage.session.get('di:panel:history'))['di:panel:history'][0]);
+  expect(Object.keys(historyEntry).sort()).toEqual(['at', 'value', 'count', 'type'].sort());
+  expect(JSON.stringify(historyEntry)).not.toContain(baseURL);
+  await extensionPage.evaluate(() => {
+    const form = document.getElementById('di-pref-form');
+    form.elements.history.checked = false;
+    form.requestSubmit();
+  });
 
   await extensionPage.evaluate(() => {
     const button = document.querySelector('#di-css .icon-btn[data-save-key]');
@@ -753,14 +782,14 @@ test('continuous picking survives multiple picks and Escape cancels it', async (
 
   await clickElement(fixturePage.locator('#save'));
   await expect.poll(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    return stored['di:lastPick'] && stored['di:lastPick'].element.id;
+    const value = await fixtureLastPayload();
+    return value && value.element.id;
   }, { timeout: 5000 }).toBe('save');
 
   await clickElement(fixturePage.locator('#shadowbtn'));
   await expect.poll(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    return stored['di:lastPick'] && stored['di:lastPick'].element.id;
+    const value = await fixtureLastPayload();
+    return value && value.element.id;
   }, { timeout: 5000 }).toBe('shadowbtn');
 
   await fixturePage.keyboard.press('Escape');
@@ -829,8 +858,7 @@ test('reference mode adds axes locators to the next pick', async () => {
   await clickElement(fixturePage.locator('#email'));
 
   const payload = await waitFor(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    const value = stored['di:lastPick'];
+    const value = await fixtureLastPayload();
     return value && value.element.id === 'email' ? value : null;
   }, 10000);
   expect(payload).toBeTruthy();
@@ -874,7 +902,7 @@ test('panel tester validates, highlights and clears a locator', async () => {
   });
   await expect.poll(() => extensionPage.evaluate(() =>
     document.getElementById('di-result').textContent
-  ), { timeout: 5000 }).toMatch(/invalid|no elements/i);
+  ), { timeout: 5000 }).toMatch(/0 matches/i);
 });
 
 test('panel tester resolves CSS selectors inside same-origin frames', async () => {
@@ -1409,9 +1437,6 @@ test('panel caps a single saved import at 500 entries', async () => {
 });
 
 test('panel drops malformed saved entries on load', async () => {
-  // Expected failure until sanitizeSaved rejects whitespace-only values; see
-  // ../../BLOCKERS.md.
-  test.fail(true, 'sanitizeSaved keeps whitespace-only values');
   const rows = [
     null,
     {},
@@ -1424,8 +1449,8 @@ test('panel drops malformed saved entries on load', async () => {
   await extensionPage.reload();
   await expect.poll(() => extensionPage.evaluate(() => ({
     rows: document.querySelectorAll('#di-saved .saved-row').length,
-    text: document.getElementById('di-saved').textContent
-  })), { timeout: 3000 }).toEqual({ rows: 1, text: expect.stringContaining('Valid') });
+    name: document.querySelector('#di-saved .saved-name')?.value
+  })), { timeout: 3000 }).toEqual({ rows: 1, name: 'Valid' });
   await extensionPage.evaluate(() => chrome.storage.local.remove('di:panel:saved'));
 });
 
@@ -1453,20 +1478,201 @@ test('panel normalises duplicate saved locator ids', async () => {
   await extensionPage.evaluate(() => chrome.storage.local.remove('di:panel:saved'));
 });
 
+test('panel discards expired requests and leaves another tab’s request alone', async () => {
+  await fixturePage.bringToFront();
+  await extensionPage.reload();
+  await expect(extensionPage.locator('#di-status')).not.toContainText('Open a page, then pick');
+  const key = `di:panel:focus:${fixtureTabId}`;
+  const other = 'di:panel:focus:99999999';
+  await extensionPage.evaluate(async ({ key, other }) => {
+    document.getElementById('di-input').value = 'unchanged';
+    await chrome.storage.session.set({
+      [key]: { target: 'tester', at: Date.now() - 61000 },
+      [other]: { target: 'tester', at: Date.now() }
+    });
+  }, { key, other });
+  await expect.poll(() => extensionPage.evaluate(async key =>
+    Object.keys(await chrome.storage.session.get(key)), key)).toEqual([]);
+  await expect(extensionPage.locator('#di-input')).toHaveValue('unchanged');
+  expect(await extensionPage.evaluate(async key => (await chrome.storage.session.get(key))[key]?.target, other)).toBe('tester');
+  await extensionPage.evaluate(key => chrome.storage.session.remove(key), other);
+});
+
+test('a second focus write waits for the first request to be consumed', async () => {
+  await fixturePage.bringToFront();
+  await extensionPage.reload();
+  await expect(extensionPage.locator('#di-status')).not.toContainText('Open a page, then pick');
+  const key = `di:panel:focus:${fixtureTabId}`;
+  await extensionPage.evaluate(async key => {
+    const session = chrome.storage.session;
+    const remove = session.remove.bind(session);
+    window.focusClaims = [];
+    session.remove = async name => {
+      if (name === key) {
+        const blocked = await navigator.locks.request(key, { ifAvailable: true }, lock => !lock);
+        window.focusClaims.push(blocked);
+        if (window.focusClaims.length === 1) {
+          // Queue the next writer precisely between the panel's get and remove.
+          // Awaiting it here would deadlock the first exclusive claim.
+          window.focusWriter = navigator.locks.request(key, () =>
+            session.set({ [key]: { target: 'heal', at: Date.now() } }));
+        }
+      }
+      return remove(name);
+    };
+    await session.set({ [key]: { target: 'tester', at: Date.now() - 61000 } });
+  }, key);
+  try {
+    await expect.poll(() => extensionPage.evaluate(() => window.focusClaims)).toEqual([true, true]);
+    await extensionPage.evaluate(() => window.focusWriter);
+    await expect.poll(() => extensionPage.evaluate(() => document.activeElement.id)).toBe('di-heal-input');
+    expect(await extensionPage.evaluate(key => chrome.storage.session.get(key), key)).toEqual({});
+  } finally {
+    await extensionPage.reload();
+    await expect(extensionPage.locator('#di-status')).not.toContainText('Open a page, then pick');
+  }
+});
+
+test('switching A to B to A clears the tester fields each time', async () => {
+  const otherPage = await context.newPage();
+  try {
+    await otherPage.goto(baseURL + '?tab=other');
+    await fixturePage.bringToFront();
+    await extensionPage.reload();
+    await expect(extensionPage.locator('#di-status')).not.toContainText('Open a page, then pick');
+    const setFields = () => extensionPage.evaluate(() => {
+      document.getElementById('di-input').value = '#private';
+      document.getElementById('di-type').value = 'xpath';
+      document.getElementById('di-type-text').value = 'private text';
+    });
+    const expectCleared = async () => {
+      await expect(extensionPage.locator('#di-input')).toHaveValue('');
+      await expect(extensionPage.locator('#di-type')).toHaveValue('auto');
+      await expect(extensionPage.locator('#di-type-text')).toHaveValue('');
+    };
+    await setFields();
+    await otherPage.bringToFront();
+    await expectCleared();
+    await setFields();
+    await fixturePage.bringToFront();
+    await expectCleared();
+    await setFields();
+    await fixturePage.reload();
+    await expectCleared();
+  } finally {
+    await otherPage.close();
+    await fixturePage.bringToFront();
+  }
+});
+
+test('returning to A consumes its pending focus request and restores its locator', async () => {
+  const otherPage = await context.newPage();
+  const key = `di:panel:focus:${fixtureTabId}`;
+  try {
+    await otherPage.goto(baseURL + '?tab=other-focus');
+    await fixturePage.bringToFront();
+    await extensionPage.reload();
+    await expect(extensionPage.locator('#di-status')).not.toContainText('Open a page, then pick');
+    await startPicking();
+    await clickElement(fixturePage.locator('#save'));
+    await expect(extensionPage.locator('#di-status')).toContainText('button#save captured');
+    await expect.poll(async () => (await fixtureLastPayload())?.css?.best?.selector).toBe('#save');
+    await extensionPage.evaluate(() => {
+      document.getElementById('di-input').value = '#from-a';
+      document.getElementById('di-type-text').value = 'from A';
+    });
+    await otherPage.bringToFront();
+    await expect(extensionPage.locator('#di-input')).toHaveValue('');
+    await extensionPage.evaluate(() => {
+      document.getElementById('di-input').value = '#from-b';
+      document.getElementById('di-type').value = 'xpath';
+      document.getElementById('di-type-text').value = 'from B';
+    });
+    await extensionPage.evaluate(key => chrome.storage.session.set({
+      [key]: { target: 'tester', at: Date.now() }
+    }), key);
+    expect((await extensionPage.evaluate(key => chrome.storage.session.get(key), key))[key]?.target).toBe('tester');
+    await expect(extensionPage.locator('#di-input')).toHaveValue('#from-b');
+    await fixturePage.bringToFront();
+    await expect(extensionPage.locator('#di-input')).toHaveValue('#save');
+    await expect(extensionPage.locator('#di-type')).toHaveValue('css');
+    await expect(extensionPage.locator('#di-type-text')).toHaveValue('');
+    await expect.poll(() => extensionPage.evaluate(key => chrome.storage.session.get(key), key)).toEqual({});
+  } finally {
+    await extensionPage.evaluate(key => chrome.storage.session.remove(key), key);
+    await otherPage.close();
+    await fixturePage.bringToFront();
+  }
+});
+
+test('a tab switch during a focus lookup leaves the request for its original tab', async () => {
+  const otherPage = await context.newPage();
+  const key = `di:panel:focus:${fixtureTabId}`;
+  try {
+    await otherPage.goto(baseURL + '?tab=lookup');
+    await fixturePage.bringToFront();
+    await extensionPage.reload();
+    await expect(extensionPage.locator('#di-status')).not.toContainText('Open a page, then pick');
+    await startPicking();
+    await clickElement(fixturePage.locator('#save'));
+    await expect(extensionPage.locator('#di-status')).toContainText('button#save captured');
+    await expect.poll(async () => (await fixtureLastPayload())?.css?.best?.selector).toBe('#save');
+    await extensionPage.evaluate(async ({ key, tabId }) => {
+      const original = chrome.runtime.sendMessage.bind(chrome.runtime);
+      const gate = new Promise(resolve => { window.releaseFocus = resolve; });
+      chrome.runtime.sendMessage = async message => {
+        if (message.type !== 'DI_GET_LAST' || message.tabId !== tabId) return original(message);
+        chrome.runtime.sendMessage = original;
+        const result = await original(message);
+        window.focusWaiting = true;
+        await gate;
+        return result;
+      };
+      document.getElementById('di-input').value = '#before-switch';
+      await chrome.storage.session.set({ [key]: { target: 'tester', at: Date.now() } });
+    }, { key, tabId: fixtureTabId });
+    await expect.poll(() => extensionPage.evaluate(() => window.focusWaiting)).toBe(true);
+    await otherPage.bringToFront();
+    await expect(extensionPage.locator('#di-input')).toHaveValue('');
+    const pending = await extensionPage.evaluate(async key => {
+      window.releaseFocus();
+      return navigator.locks.request(key, async () => (await chrome.storage.session.get(key))[key]);
+    }, key);
+    expect(pending?.target).toBe('tester');
+    await expect(extensionPage.locator('#di-input')).toHaveValue('');
+    await fixturePage.bringToFront();
+    await expect(extensionPage.locator('#di-input')).toHaveValue('#save');
+    await expect.poll(() => extensionPage.evaluate(key => chrome.storage.session.get(key), key)).toEqual({});
+  } finally {
+    await extensionPage.evaluate(async key => {
+      window.releaseFocus?.();
+      await chrome.storage.session.remove(key);
+    }, key);
+    await otherPage.close();
+    await fixturePage.bringToFront();
+    await extensionPage.reload();
+    await expect(extensionPage.locator('#di-status')).not.toContainText('Open a page, then pick');
+  }
+});
+
 test('panel applies a focus request to the tester', async () => {
   const toggle = extensionPage.locator('#di-tester-card .section-toggle');
   if ((await toggle.getAttribute('aria-expanded')) === 'true') await toggle.click();
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
 
-  await extensionPage.evaluate(() => chrome.storage.local.set({
-    'di:panel:focus': { target: 'tester', at: Date.now(), type: 'css', value: '#save' }
-  }));
+  await startPicking();
+  await clickElement(fixturePage.locator('#save'));
+  await expect.poll(async () => (await fixtureLastPayload())?.element?.id).toBe('save');
+  await extensionPage.evaluate((tabId) => chrome.storage.session.set({
+    [`di:panel:focus:${tabId}`]: { target: 'tester', at: Date.now() }
+  }), fixtureTabId);
   await expect(toggle).toHaveAttribute('aria-expanded', 'true', { timeout: 5000 });
   await expect(extensionPage.locator('#di-input')).toHaveValue('#save');
-  await expect.poll(() => extensionPage.evaluate(async () => {
-    const data = await chrome.storage.local.get('di:panel:focus');
-    return data['di:panel:focus'];
-  }), { timeout: 5000 }).toBeUndefined();
+  await expect.poll(() => extensionPage.evaluate(async (tabId) => {
+    const key = `di:panel:focus:${tabId}`;
+    const data = await chrome.storage.session.get(key);
+    return data[key];
+  }, fixtureTabId), { timeout: 5000 }).toBeUndefined();
   await extensionPage.evaluate(() => {
     const input = document.getElementById('di-input');
     input.value = '';
@@ -1774,8 +1980,8 @@ test('panel saves and removes a locator with the star action', async () => {
   await startPicking();
   await clickElement(fixturePage.locator('#save'));
   await waitFor(async () => {
-    const stored = await extensionPage.evaluate(() => chrome.storage.session.get('di:lastPick'));
-    return stored['di:lastPick'] && stored['di:lastPick'].element.id === 'save';
+    const value = await fixtureLastPayload();
+    return value && value.element.id === 'save';
   }, 10000);
   await expect.poll(() => extensionPage.evaluate(() =>
     document.querySelectorAll('#di-css button[data-save-key]').length
@@ -1805,6 +2011,36 @@ test('panel saves and removes a locator with the star action', async () => {
   expect(await extensionPage.evaluate(() =>
     document.querySelector('#di-css button[data-save-key="css::#save"]').getAttribute('aria-pressed')
   )).toBe('false');
+});
+
+test('saving a locator confirms a URL containing query and fragment', async () => {
+  await extensionPage.evaluate(() => chrome.storage.local.remove('di:panel:saved'));
+  await extensionPage.reload();
+  const sensitiveURL = baseURL + '?token=private-value#fragment';
+  await fixturePage.goto(sensitiveURL);
+  await startPicking();
+  await clickElement(fixturePage.locator('#save'));
+  await expect.poll(async () => (await fixtureLastPayload())?.url).toBe(sensitiveURL);
+  // The worker may have cached this pick while the panel still shows the
+  // previous page's identical #save star. Wait for the rendered URL itself.
+  await expect(extensionPage.locator('#di-info dd').filter({ hasText: 'token=private-value' })).toHaveText(sensitiveURL);
+  const star = extensionPage.locator('#di-css button[data-save-key="css::#save"]');
+  await expect(star).toBeVisible();
+  // The panel is a background tab in this harness. Chrome can suppress
+  // native dialogs there, so exercise the prompt contract explicitly.
+  const respond = answer => star.evaluate((button, accepted) => {
+    const original = window.confirm;
+    let prompt;
+    window.confirm = message => { prompt = message; return accepted; };
+    try { button.click(); } finally { window.confirm = original; }
+    return prompt;
+  }, answer);
+  expect(await respond(false)).toContain('full page URL');
+  expect((await extensionPage.evaluate(() => chrome.storage.local.get('di:panel:saved')))['di:panel:saved'] || []).toEqual([]);
+  expect(await respond(true)).toContain('full page URL');
+  await expect.poll(async () => (await extensionPage.evaluate(() => chrome.storage.local.get('di:panel:saved')))['di:panel:saved']?.[0]?.url).toBe(sensitiveURL);
+  await extensionPage.evaluate(() => chrome.storage.local.remove('di:panel:saved'));
+  await fixturePage.goto(baseURL);
 });
 
 test('panel locks the healing input while checking', async () => {
@@ -1883,7 +2119,7 @@ test('panel healing exports a JSON report and clears the rows', async () => {
   expect(csvDownload.suggestedFilename()).toMatch(/^dom-inspector-healing-.*\.csv$/);
   const csvText = fs.readFileSync(await csvDownload.path(), 'utf8');
   const csvRows = csvText.trim().split(/\r?\n/);
-  expect(csvRows[0]).toBe('index,original,status,count,type,error,fixed,fixedType,score,elementTag,elementId');
+  expect(csvRows[0]).toBe('index,original,status,count,type,error,fixed,fixedType,score,elementTag,elementId,review,suggestion');
   expect(csvRows.length).toBe(3);
   expect(csvText).toContain('"fixed"');
   expect(csvText).toContain('"#save"');
@@ -1912,16 +2148,21 @@ test('panel persists language and picking toggles across reload', async () => {
     set('di-unique', true, 'change');
     set('di-continuous', true, 'change');
   });
-  await extensionPage.waitForTimeout(300);
+  const expected = { lang: 'csharp', await: true, unique: true, continuous: true };
+  // Storage writes are debounced and reload completes before async panel init.
+  // Check both boundaries independently.
+  await expect.poll(() => extensionPage.evaluate(async () =>
+    (await chrome.storage.local.get('di:panel:settings'))['di:panel:settings']
+  )).toMatchObject(expected);
   await extensionPage.reload();
-  const state = await extensionPage.evaluate(() => ({
+  await expect.poll(() => extensionPage.evaluate(() => ({
     lang: document.getElementById('di-lang').value,
     await: document.getElementById('di-await').checked,
     unique: document.getElementById('di-unique').checked,
     continuous: document.getElementById('di-continuous').checked
-  }));
-  expect(state).toEqual({ lang: 'csharp', await: true, unique: true, continuous: true });
+  }))).toEqual(expected);
   await extensionPage.evaluate(() => document.getElementById('di-reset').click());
+  await expect(extensionPage.locator('#di-reset')).toBeEnabled();
   await expect(extensionPage.locator('#di-lang')).toHaveValue('js');
 });
 
@@ -1976,7 +2217,7 @@ test('panel sanitizes corrupted persisted settings on reload', async () => {
   });
 });
 
-test('panel healing replaces a non-unique selector with a verified unique fix', async () => {
+test('panel healing keeps the original count and separates ambiguous suggestions from fixes', async () => {
   await fixturePage.goto(baseURL);
   await fixturePage.waitForLoadState('domcontentloaded');
   await fixturePage.bringToFront();
@@ -2001,13 +2242,11 @@ test('panel healing replaces a non-unique selector with a verified unique fix', 
   expect(checked.some((value) => value.includes('status-many'))).toBe(true);
   expect(checked.some((value) => value.includes('status-broken'))).toBe(true);
 
-  await extensionPage.evaluate(() => document.getElementById('di-heal-fix').click());
-  await expect.poll(() => extensionPage.evaluate(() =>
-    [...document.querySelectorAll('#di-heal-results .heal-row')].every((row) => !/status-(pending|checking)/.test(row.className))
-  ), { timeout: 15000 }).toBe(true);
+  await applyHealingFix();
+  await expect(extensionPage.locator('#di-heal-results .status-suggestion')).toContainText('First-match suggestion');
 
   const result = await extensionPage.evaluate(() => {
-    const fixedRow = document.querySelector('#di-heal-results .heal-row.status-fixed');
+    const fixedRow = document.querySelector('#di-heal-results .heal-row.status-suggestion');
     return {
       fixedRows: document.querySelectorAll('#di-heal-results .heal-row.status-fixed').length,
       original: fixedRow ? fixedRow.querySelector('.heal-selector').textContent : null,
@@ -2015,7 +2254,20 @@ test('panel healing replaces a non-unique selector with a verified unique fix', 
       failedRows: document.querySelectorAll('#di-heal-results .heal-row.status-fix-failed').length
     };
   });
-  expect(result.fixedRows).toBe(1);
+  expect(result.fixedRows).toBe(0);
+  const downloading = extensionPage.waitForEvent('download');
+  await extensionPage.evaluate(() => document.getElementById('di-heal-json').click());
+  const report = JSON.parse(fs.readFileSync(await (await downloading).path(), 'utf8'));
+  const ambiguous = report.results.find(row => row.original === '.rowbtn');
+  expect(ambiguous).toMatchObject({ status: 'suggestion', fixed: null, suggestion: result.fix });
+  expect(ambiguous.count).toBeGreaterThan(1);
+  await extensionPage.evaluate(() => {
+    const input = document.getElementById('di-heal-input');
+    input.value = '#edited';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await expect(extensionPage.locator('#di-heal-json')).toBeDisabled();
+  await expect(extensionPage.locator('#di-heal-results .heal-row')).toHaveCount(0);
   expect(result.original).toBe('.rowbtn');
   expect(result.fix).toBeTruthy();
   expect(result.fix).not.toBe('.rowbtn');
@@ -2023,6 +2275,868 @@ test('panel healing replaces a non-unique selector with a verified unique fix', 
 
   const verified = await sendToFixture({ type: 'DI_TEST', locatorType: 'auto', value: result.fix }, { frameId: 0 });
   expect(verified).toMatchObject({ ok: true, count: 1 });
+});
+
+test('panel records, verifies and converts the same Selenium XPath locally', async () => {
+  await fixturePage.bringToFront();
+  await fixturePage.goto(baseURL);
+  await expect(extensionPage.locator('#di-empty')).toBeVisible();
+  const script = 'driver.findElement(By.xpath("//h1"))';
+  await extensionPage.evaluate(script => {
+    const input = document.getElementById('di-heal-input');
+    input.value = script;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('di-heal-check').click();
+    document.getElementById('di-xpath-script').value = script + ';\n' + script + ';\nBy.xpath("//missing")';
+    document.getElementById('di-xpath-check').click();
+    document.getElementById('studio-locator').value = script;
+    document.getElementById('studio-convert').click();
+    document.getElementById('di-pom-record').click();
+  }, script);
+  await expect(extensionPage.locator('#di-heal-results .status-ok')).toContainText('//h1');
+  await expect(extensionPage.locator('#di-xpath-results')).toContainText('2 in script · 1 page match');
+  await expect(extensionPage.locator('#di-xpath-results')).toContainText('0 page matches');
+  const copiedXPath = await extensionPage.evaluate(() => {
+    const clipboard = navigator.clipboard;
+    let value;
+    Object.defineProperty(clipboard, 'writeText', { configurable: true, value: async text => { value = text; } });
+    try { document.querySelector('[aria-label="Copy XPath //missing"]').click(); }
+    finally { delete clipboard.writeText; }
+    return value;
+  });
+  expect(copiedXPath).toBe('//missing');
+  await expect(extensionPage.locator('#studio-converted')).toHaveValue('page.locator("xpath=//h1")');
+  await startPicking();
+  await clickElement(fixturePage.locator('#save'));
+  await expect(extensionPage.locator('#di-pom-output')).toHaveValue(/this\.save = page\.locator/);
+  await extensionPage.evaluate(() => {
+    document.getElementById('studio-current').click();
+    document.getElementById('studio-url').value = 'https://example.test/checkout';
+    document.getElementById('studio-action').value = 'visible';
+    document.getElementById('studio-add').click();
+  });
+  expect(await extensionPage.locator('#studio-code').inputValue()).toContain('await page.goto("https://example.test/checkout")');
+  await expect(extensionPage.locator('#studio-code')).toHaveValue(/await expect\(page\.getByTestId\('save-btn'\)\)\.toBeVisible/);
+  await expect(extensionPage.locator('#di-html')).toHaveValue(/<button.*Save changes/);
+  const yaml = await extensionPage.locator('#di-yaml').inputValue();
+  expect(yaml).toContain('Save changes');
+  await expect(fixturePage.locator('#save')).toMatchAriaSnapshot(yaml);
+  await expect(extensionPage.locator('#di-assertion')).toHaveValue(/toMatchAriaSnapshot/);
+  expect(errors).toEqual([]);
+});
+
+test('panel removes legacy Web Storage history, handoff and pasted batch text on opening', async () => {
+  await extensionPage.evaluate(async () => {
+    localStorage.setItem('di:panel:history', '[{"url":"private"}]');
+    localStorage.setItem('di:panel:focus', '{"target":"tester","value":"private"}');
+    localStorage.setItem('di:panel:settings', '{"healText":"private"}');
+    await chrome.storage.local.set({ 'di:panel:settings': { healText: 'private', lang: 'js' } });
+  });
+  await extensionPage.reload();
+  await expect.poll(() => extensionPage.evaluate(async () => ({
+    history: localStorage.getItem('di:panel:history'),
+    focus: localStorage.getItem('di:panel:focus'),
+    fallback: JSON.parse(localStorage.getItem('di:panel:settings'))?.healText || '',
+    batch: (await chrome.storage.local.get('di:panel:settings'))['di:panel:settings'].healText
+  }))).toEqual({ history: null, focus: null, fallback: '', batch: '' });
+  await expect(extensionPage.locator('#di-heal-input')).toHaveValue('');
+  await extensionPage.evaluate(() => localStorage.removeItem('di:panel:settings'));
+});
+
+test('legacy history preference does not opt in to session history', async () => {
+  await extensionPage.evaluate(async () => {
+    await chrome.storage.local.set({ 'di:preferences': { history: true } });
+    await chrome.storage.session.remove('di:panel:history');
+  });
+  await extensionPage.reload();
+  await expect(extensionPage.locator('#di-pref-form [name="history"]')).not.toBeChecked();
+  await expect(extensionPage.locator('#di-status')).not.toContainText('Open a page, then pick');
+  await startPicking();
+  await clickElement(fixturePage.locator('#save'));
+  // A restored pick uses a different status. A fresh capture queues the
+  // history write before publishing this status, so drain that same lock.
+  await expect(extensionPage.locator('#di-status')).toContainText('button#save captured');
+  await extensionPage.evaluate(() => navigator.locks.request('di:panel:history', () => {}));
+  expect(await extensionPage.evaluate(() => chrome.storage.local.get('di:panel:history'))).toEqual({});
+  expect(await extensionPage.evaluate(async () => (await chrome.storage.session.get('di:panel:history'))['di:panel:history'] || [])).toEqual([]);
+  await extensionPage.evaluate(() => chrome.storage.local.remove('di:preferences'));
+});
+
+test('turning off session history clears previously recorded picks', async () => {
+  await extensionPage.evaluate(() => {
+    const form = document.getElementById('di-pref-form');
+    form.elements.history.checked = true;
+    form.requestSubmit();
+  });
+  await expect.poll(async () => (await extensionPage.evaluate(() => chrome.storage.local.get('di:preferences')))['di:preferences']?.sessionHistory).toBe(true);
+  await startPicking();
+  await clickElement(fixturePage.locator('#save'));
+  await expect.poll(async () => ((await extensionPage.evaluate(() => chrome.storage.session.get('di:panel:history')))['di:panel:history'] || []).length).toBeGreaterThan(0);
+  await extensionPage.evaluate(() => {
+    const form = document.getElementById('di-pref-form');
+    form.elements.history.checked = false;
+    form.requestSubmit();
+  });
+  await expect.poll(async () => ((await extensionPage.evaluate(() => chrome.storage.session.get('di:panel:history')))['di:panel:history'] || []).length).toBe(0);
+});
+
+test('custom attributes, quotes, privacy and Playwright target apply across picks', async () => {
+  await fixturePage.bringToFront();
+  await fixturePage.evaluate(() => {
+    const button = document.getElementById('save');
+    button.setAttribute('data-qa', 'unique-qa');
+    button.setAttribute('value', 'redact-this');
+  });
+  const configure = version => extensionPage.evaluate(version => {
+    const form = document.getElementById('di-pref-form');
+    form.elements.testId.value = 'data-qa';
+    form.elements.quote.value = 'double';
+    form.elements.excluded.value = 'id, class';
+    form.elements.noAttributes.checked = version === '17';
+    form.elements.disableSuggestions.checked = version === '17';
+    form.elements.history.checked = false;
+    form.elements.version.value = version;
+    form.requestSubmit();
+  }, version);
+  await configure('49');
+  await expect.poll(async () => (await sendToFixture({
+    type: 'DI_TEST', locatorType: 'playwright', value: 'page.getByTestId("unique-qa")'
+  }, { frameId: 0 })).count).toBe(1);
+  await extensionPage.evaluate(() => document.getElementById('di-clear-history').click());
+  await startPicking();
+  await clickElement(fixturePage.locator('#save'));
+  await expect(extensionPage.locator('#di-pw')).toContainText('getByTestId("unique-qa")');
+  await expect(extensionPage.locator('#di-css')).not.toContainText('#save');
+  await expect(extensionPage.locator('#di-html')).not.toHaveValue(/redact-this/);
+  await extensionPage.evaluate(() => {
+    document.getElementById('studio-clear').click();
+    document.getElementById('studio-current').click();
+    document.getElementById('studio-output').value = 'playwright';
+    document.getElementById('studio-action').value = 'visible';
+    document.getElementById('studio-add').click();
+  });
+  await expect(extensionPage.locator('#studio-code')).toHaveValue(/testIdAttribute: "data-qa"/);
+  await configure('17');
+  await expect(extensionPage.locator('#di-assertion')).toHaveValue(/Requires Playwright/);
+  await startPicking();
+  await clickElement(fixturePage.locator('#email'));
+  await expect(extensionPage.locator('#di-html')).toHaveValue(/type="email"/);
+  await expect(extensionPage.locator('#di-pw')).not.toContainText('getBy');
+  await expect(extensionPage.locator('#di-input')).toHaveAttribute('aria-autocomplete', 'none');
+  await expect.poll(async () => {
+    const pick = await fixtureLastPayload();
+    return pick?.element.id === 'email' && pick.css.candidates.every(row => !row.selector.includes('[')) &&
+      pick.xpath.candidates.every(row => !row.xpath.includes('@'));
+  }).toBe(true);
+  expect(await extensionPage.evaluate(async () => (await chrome.storage.session.get('di:panel:history'))['di:panel:history'] || [])).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test('recorded page object copy and download preserve the Page for reserved element IDs', async () => {
+  // Exercise the default XPath strategy even after a test has disabled ID attributes.
+  await extensionPage.evaluate(() => chrome.storage.local.remove('di:preferences'));
+  await fixturePage.bringToFront();
+  await fixturePage.goto(baseURL);
+  const names = ['page', 'save', 'constructor', '__proto__', 'prototype', 'then', 'page2'];
+  await fixturePage.evaluate(names => {
+    document.body.replaceChildren(...names.map(id => {
+      const button = document.createElement('button');
+      button.id = id;
+      button.textContent = 'Save';
+      return button;
+    }));
+  }, names);
+  await extensionPage.evaluate(() => document.getElementById('di-pom-clear').click());
+  for (const [i, id] of names.entries()) {
+    await startPicking();
+    await clickElement(fixturePage.locator('#' + id));
+    await expect(extensionPage.locator('#di-html')).toHaveValue(`<button id="${id}">Save</button>`);
+    await extensionPage.evaluate(() => document.getElementById('di-pom-add').click());
+    await expect(extensionPage.locator('#di-pom-count')).toHaveText(`${i + 1} recorded`);
+  }
+  const preview = await extensionPage.locator('#di-pom-output').inputValue();
+  // Capture the exact clipboard payload without changing the machine clipboard.
+  const copied = await extensionPage.evaluate(async () => {
+    const clipboard = navigator.clipboard;
+    let value;
+    Object.defineProperty(clipboard, 'writeText', { configurable: true, value: async text => { value = text; } });
+    try { document.getElementById('di-pom-copy').click(); } finally { delete clipboard.writeText; }
+    return value;
+  });
+  const exported = extensionPage.waitForEvent('download');
+  await extensionPage.evaluate(() => document.getElementById('di-pom-export').click());
+  const download = await exported;
+  expect(download.suggestedFilename()).toBe('page-objects.js');
+  const source = fs.readFileSync(await download.path(), 'utf8');
+  expect(source).toBe(preview);
+  expect(copied).toBe(source);
+  const { PageObjects } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+  const page = { locator: xpath => ({ xpath }) };
+  const model = new PageObjects(page);
+  expect(model.page).toBe(page);
+  expect(model.constructor).toBe(PageObjects);
+  expect(Object.getPrototypeOf(model)).toBe(PageObjects.prototype);
+  expect(model.then).toBeUndefined();
+  expect(model.page2.xpath).toContain("'page'");
+  expect(model.save.xpath).toContain("'save'");
+  const csvPending = extensionPage.waitForEvent('download');
+  await extensionPage.evaluate(() => document.getElementById('di-pom-export-csv').click());
+  const csvDownload = await csvPending;
+  expect(csvDownload.suggestedFilename()).toBe('page-objects.csv');
+  const csv = fs.readFileSync(await csvDownload.path(), 'utf8');
+  expect(csv).toContain('"page2","page.locator(');
+  expect(csv).not.toContain(baseURL);
+  await extensionPage.evaluate(() => document.querySelector('#di-pom-rows button').click());
+  await expect(extensionPage.locator('#di-pom-rows tr')).toHaveCount(names.length - 1);
+  expect(await extensionPage.locator('#di-pom-output').inputValue()).not.toContain("@id='page'");
+  expect(Object.values(model).slice(1).map(locator => locator.xpath)).toEqual(names.map(id => `//*[@id='${id}']`));
+  expect(errors).toEqual([]);
+});
+
+test('Auto treats quoted frameLocator as text and autocomplete replaces the entire attribute at mid-name', async () => {
+  await fixturePage.bringToFront();
+  await fixturePage.goto(baseURL);
+  const literal = "Example .frameLocator('#inner')";
+  await fixturePage.evaluate(text => {
+    const target = document.createElement('button');
+    target.textContent = text;
+    target.setAttribute('data-qa', 'save');
+    document.body.replaceChildren(target);
+  }, literal);
+  expect(fixturePage.frames()).toHaveLength(1);
+  const target = fixturePage.getByText(literal, { exact: true });
+  await expect(target).toHaveCount(1);
+  await extensionPage.evaluate(text => {
+    document.getElementById('di-type').value = 'auto';
+    document.getElementById('di-input').value = `page.getByText(${JSON.stringify(text)}, { exact: true })`;
+    document.getElementById('di-test').click();
+  }, literal);
+  await expect(extensionPage.locator('#di-result')).toContainText('Valid PLAYWRIGHT: 1 match');
+  await expect(target).toHaveCSS('outline-style', 'solid');
+  await extensionPage.evaluate(() => document.getElementById('di-clear').click());
+  await startPicking();
+  await clickElement(target);
+  await expect(extensionPage.locator('#di-html')).toHaveValue(/data-qa="save"/);
+  await extensionPage.evaluate(() => {
+    const input = document.getElementById('di-input');
+    input.focus();
+    input.value = '//*[@data-]';
+    const pos = '//*[@da'.length;
+    input.setSelectionRange(pos, pos);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const option = extensionPage.getByRole('option', { name: "@data-qa='save'", exact: true });
+  await expect(option).toBeVisible();
+  await option.click();
+  await expect(extensionPage.locator('#di-input')).toHaveValue("//*[@data-qa='save']");
+  await expect(extensionPage.locator('#di-suggestions')).toBeHidden();
+  await expect(extensionPage.locator('#di-live-badge')).toHaveText('xpath · 1');
+  expect(errors).toEqual([]);
+});
+
+test('tester and locator rows compare the selected node and refresh counts', async () => {
+  // Earlier cases exercise persisted filters. Keep the row visible at 2 and 0 matches.
+  await extensionPage.locator('#di-unique').uncheck();
+  await fixturePage.goto(baseURL);
+  await fixturePage.bringToFront();
+  await startPicking();
+  await clickElement(fixturePage.locator('#save'));
+  await expect(extensionPage.locator('#di-html')).toHaveValue(/id="save"/);
+  const runTest = async (value) => {
+    await extensionPage.evaluate((selector) => {
+      const input = document.getElementById('di-input');
+      input.value = selector;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('di-type').value = 'css';
+      document.getElementById('di-test').click();
+    }, value);
+  };
+  await runTest('#save');
+  await expect(extensionPage.locator('#di-result')).toContainText('matches picked element');
+  await runTest('#email');
+  await expect(extensionPage.locator('#di-result')).toContainText('different element');
+  await expect(extensionPage.locator('#di-result')).toHaveClass(/warn/);
+
+  const row = extensionPage.locator('#di-css .loc-row').filter({ has: extensionPage.locator('code.loc-value', { hasText: /^#save$/ }) }).first();
+  await expect(row).toContainText('unique');
+  await expect(row).toContainText('Recommended');
+  await fixturePage.evaluate(() => document.body.appendChild(document.querySelector('#save').cloneNode(true)));
+  await row.locator('button[title="Test & highlight"]').click();
+  await expect(extensionPage.locator('#di-result')).toContainText('matches picked element');
+  await expect(row.locator('.pill.count')).toContainText('2');
+  await expect(row).not.toContainText('unique');
+  await expect(row).not.toContainText('Recommended');
+  await fixturePage.evaluate(() => document.querySelectorAll('#save').forEach(node => node.remove()));
+  await row.locator('button[title="Test & highlight"]').click();
+  await expect(extensionPage.locator('#di-result')).toContainText('0 matches');
+  await expect(extensionPage.locator('#di-result')).toContainText('picked element detached');
+  await expect(row).toContainText('no match');
+  await fixturePage.evaluate(() => { const replacement = document.createElement('button'); replacement.id = 'save'; document.body.appendChild(replacement); });
+  await row.locator('button[title="Test & highlight"]').click();
+  await expect(extensionPage.locator('#di-result')).toContainText('picked element detached');
+  await expect(row).toContainText('unique');
+  await expect(row).not.toContainText('no match');
+  await expect(row).not.toContainText('Recommended');
+  await runTest('[');
+  await expect(extensionPage.locator('#di-result')).toContainText('Invalid CSS');
+  await fixturePage.goto(baseURL);
+});
+
+test('tester ignores a delayed response for a previous pick', async () => {
+  await fixturePage.goto(baseURL);
+  await startPicking();
+  await clickElement(fixturePage.locator('#save'));
+  await expect(extensionPage.locator('#di-html')).toHaveValue(/id="save"/);
+  await extensionPage.evaluate(() => {
+    const original = chrome.tabs.sendMessage.bind(chrome.tabs);
+    window.__restoreDelayedTest = () => { chrome.tabs.sendMessage = original; };
+    chrome.tabs.sendMessage = (...args) => {
+      const request = original(...args);
+      return args[1].type === 'DI_TEST' && args[1].highlight
+        ? request.then(value => new Promise(resolve => setTimeout(() => resolve(value), 800)))
+        : request;
+    };
+    document.getElementById('di-input').value = '#save';
+    document.getElementById('di-type').value = 'css';
+    document.getElementById('di-test').click();
+  });
+  await startPicking();
+  await clickElement(fixturePage.locator('#email'));
+  await expect(extensionPage.locator('#di-html')).toHaveValue(/id="email"/);
+  await extensionPage.evaluate(() => { document.getElementById('di-result').textContent = 'new selection'; });
+  await extensionPage.waitForTimeout(1000);
+  await expect(extensionPage.locator('#di-result')).toHaveText('new selection');
+  await extensionPage.evaluate(() => window.__restoreDelayedTest());
+});
+
+test.describe('reset storage outcomes', () => {
+  for (const failure of ['none', 'preferences', 'panel settings', 'history cleanup']) {
+    test(`reset reports ${failure === 'none' ? 'success' : failure + ' failure'}`, async () => {
+      await extensionPage.evaluate(async () => {
+        await chrome.storage.local.set({
+          'di:preferences': { sessionHistory: true, testId: 'data-example' },
+          'di:panel:settings': { lang: 'python' }
+        });
+      });
+      await extensionPage.reload();
+      await expect(extensionPage.locator('#di-pref-form [name="history"]')).toBeChecked();
+      await expect(extensionPage.locator('#di-lang')).toHaveValue('python');
+      await expect(extensionPage.locator('#di-status')).not.toContainText('Open a page, then pick');
+      await extensionPage.evaluate(async failure => {
+        await chrome.storage.session.set({
+          'di:panel:history': [{ type: 'css', value: '#dummy', count: 1, at: 123 }]
+        });
+        const local = chrome.storage.local;
+        const session = chrome.storage.session;
+        const set = local.set;
+        const remove = session.remove;
+        window.__restoreResetStorage = () => { local.set = set; session.remove = remove; };
+        local.set = function (items, ...args) {
+          if ((failure === 'preferences' && Object.hasOwn(items, 'di:preferences')) ||
+              (failure === 'panel settings' && Object.hasOwn(items, 'di:panel:settings'))) {
+            return Promise.reject(new Error('simulated storage failure'));
+          }
+          return set.call(local, items, ...args);
+        };
+        session.remove = function (keys, ...args) {
+          if (failure === 'history cleanup' && (keys === 'di:panel:history' ||
+              (Array.isArray(keys) && keys.includes('di:panel:history')))) {
+            return Promise.reject(new Error('simulated storage failure'));
+          }
+          return remove.call(session, keys, ...args);
+        };
+      }, failure);
+      try {
+        await extensionPage.locator('#di-reset').click();
+        const status = extensionPage.locator('#di-status');
+        if (failure === 'none') {
+          await expect(status).toContainText('Panel settings reset');
+        } else {
+          await expect(status).toContainText('Reset incomplete');
+          await expect(status).toContainText(failure);
+          await expect(extensionPage.locator('#di-toast')).not.toContainText('Panel settings reset');
+        }
+        const stored = await extensionPage.evaluate(async () => ({
+          local: await chrome.storage.local.get(['di:preferences', 'di:panel:settings']),
+          session: await chrome.storage.session.get('di:panel:history')
+        }));
+        expect(stored.local['di:preferences'].sessionHistory === true).toBe(failure === 'preferences');
+        expect(stored.local['di:panel:settings'].lang).toBe(failure === 'panel settings' ? 'python' : 'js');
+        expect(stored.session['di:panel:history'] || []).toEqual(failure === 'history cleanup'
+          ? [{ type: 'css', value: '#dummy', count: 1, at: 123 }] : []);
+      } finally {
+        await extensionPage.evaluate(async () => {
+          window.__restoreResetStorage();
+          await chrome.storage.local.remove(['di:preferences', 'di:panel:settings']);
+          await chrome.storage.session.remove('di:panel:history');
+        });
+      }
+    });
+  }
+});
+
+// Pause after the real probe has returned so changes occur between discovery and dispatch.
+const pauseActionProbe = async (selector, phase) => {
+  await extensionPage.evaluate(({ selector, phase }) => {
+    window.__actionExecute = chrome.scripting.executeScript.bind(chrome.scripting);
+    window.__actionProbeReady = false;
+    chrome.scripting.executeScript = async (...args) => {
+      const result = await window.__actionExecute(...args);
+      if (args[0].args?.[4] === phase) {
+        window.__actionProbeReady = true;
+        await new Promise((resolve) => { window.__releaseActionProbe = resolve; });
+      }
+      return result;
+    };
+    document.getElementById('di-input').value = selector;
+    document.getElementById('di-type').value = 'css';
+    document.getElementById('di-click').click();
+  }, { selector, phase });
+  await expect.poll(() => extensionPage.evaluate(() => window.__actionProbeReady)).toBe(true);
+};
+
+const releaseActionProbe = async () => {
+  await extensionPage.evaluate(() => window.__releaseActionProbe());
+  await expect.poll(() => extensionPage.evaluate(() => document.getElementById('di-click').disabled)).toBe(false);
+};
+
+const restoreActionProbe = async () => {
+  await extensionPage.evaluate(() => {
+    if (window.__releaseActionProbe) window.__releaseActionProbe();
+    if (window.__actionExecute) chrome.scripting.executeScript = window.__actionExecute;
+    delete window.__actionExecute;
+    delete window.__releaseActionProbe;
+    delete window.__actionProbeReady;
+  });
+};
+
+for (const type of ['css', 'xpath']) {
+  test(`action refuses ${type} matches in multiple frames`, async () => {
+    await fixturePage.goto(baseURL);
+    await fixturePage.bringToFront();
+    await fixturePage.frameLocator('#frame').locator('#inner').waitFor();
+    await fixturePage.evaluate(() => {
+      window.__raceClicks = 0;
+      document.addEventListener('click', () => window.__raceClicks++);
+      const button = document.querySelector('#frame').contentDocument.createElement('button');
+      button.id = 'save';
+      button.onclick = () => { window.parent.__raceClicks++; };
+      document.querySelector('#frame').contentDocument.body.append(button);
+    });
+    await extensionPage.evaluate(({ type }) => {
+      document.getElementById('di-type').value = type;
+      document.getElementById('di-input').value = type === 'css' ? '#save' : "//*[@id='save']";
+      document.getElementById('di-click').click();
+    }, { type });
+    await expect.poll(() => extensionPage.evaluate(() => document.getElementById('di-click').disabled)).toBe(false);
+    await expect(extensionPage.locator('#di-result')).toContainText(/matched 2 elements/i);
+    expect(await fixturePage.evaluate(() => window.__raceClicks)).toBe(0);
+  });
+}
+
+for (const change of ['replacement', 'navigation', 'tab switch', 'window switch']) {
+  test(`action does not dispatch after ${change} during its probe`, async () => {
+    await fixturePage.goto(baseURL);
+    await fixturePage.bringToFront();
+    await fixturePage.evaluate(() => {
+      sessionStorage.setItem('raceClicks', '0');
+      document.addEventListener('click', () => sessionStorage.setItem('raceClicks', String(Number(sessionStorage.getItem('raceClicks')) + 1)));
+    });
+    let other;
+    let otherWindowId;
+    try {
+      await pauseActionProbe('#save', change === 'replacement' ? 'confirm' : false);
+      if (change === 'replacement') {
+        await fixturePage.evaluate(() => {
+          const old = document.getElementById('save');
+          old.replaceWith(old.cloneNode(true));
+        });
+      } else if (change === 'navigation') {
+        await fixturePage.reload();
+        await fixturePage.evaluate(() => document.addEventListener('click', () => sessionStorage.setItem('raceClicks', '1')));
+      } else if (change === 'tab switch') {
+        other = await context.newPage();
+        await other.goto(baseURL);
+        await other.bringToFront();
+      } else {
+        otherWindowId = await extensionPage.evaluate(async (url) => (await chrome.windows.create({ url, focused: true })).id, baseURL);
+      }
+      await releaseActionProbe();
+      if (change === 'replacement') await expect(extensionPage.locator('#di-result')).toContainText(/changed/i);
+      expect(await fixturePage.evaluate(() => sessionStorage.getItem('raceClicks'))).toBe('0');
+      await expect(extensionPage.locator('#di-result')).not.toContainText('Clicked <button>');
+    } finally {
+      await restoreActionProbe();
+      if (other) await other.close();
+      if (otherWindowId != null) await extensionPage.evaluate((id) => chrome.windows.remove(id), otherWindowId);
+      await fixturePage.bringToFront();
+    }
+  });
+}
+
+test('final injection pins the probed document even if the tab reloads before Chrome receives it', async () => {
+  await fixturePage.goto(baseURL);
+  await fixturePage.bringToFront();
+  await fixturePage.frameLocator('#frame').locator('#inner').waitFor();
+  try {
+    await extensionPage.evaluate(() => {
+      const execute = chrome.scripting.executeScript.bind(chrome.scripting);
+      window.__actionExecute = execute;
+      window.__actionTrace = {};
+      chrome.scripting.executeScript = async (request) => {
+        const phase = request.args?.[4];
+        if (phase === true) {
+          window.__actionTrace.dispatch = request.target;
+          await new Promise(resolve => { window.__releaseActionProbe = resolve; });
+        }
+        const entries = await execute(request);
+        if (phase === false) {
+          window.__actionTrace.probed = entries.find(entry => entry.result?.matched === 1)?.documentId;
+        }
+        return entries;
+      };
+      document.getElementById('di-type').value = 'css';
+      document.getElementById('di-input').value = '#inner';
+      document.getElementById('di-click').click();
+    });
+    await expect.poll(() => extensionPage.evaluate(() => !!window.__actionTrace.dispatch)).toBe(true);
+    const trace = await extensionPage.evaluate(() => window.__actionTrace);
+    expect(trace.probed).toBeTruthy();
+    expect(trace.dispatch).toEqual({ tabId: fixtureTabId, documentIds: [trace.probed] });
+    await fixturePage.reload();
+    await fixturePage.frameLocator('#frame').locator('#inner').waitFor();
+    await fixturePage.evaluate(() => {
+      window.__afterReload = 0;
+      document.querySelector('#frame').contentDocument.addEventListener('click', () => window.__afterReload++);
+    });
+    await releaseActionProbe();
+    expect(await fixturePage.evaluate(() => window.__afterReload)).toBe(0);
+  } finally {
+    await restoreActionProbe();
+    await extensionPage.evaluate(() => { delete window.__actionTrace; });
+  }
+});
+
+test('picker warns when a same-origin inner frame has a cross-origin ancestor', async () => {
+  await fixturePage.goto(baseURL);
+  await fixturePage.bringToFront();
+  await fixturePage.evaluate(url => {
+    const frame = document.createElement('iframe');
+    frame.id = 'cross-parent';
+    frame.src = url;
+    frame.style.cssText = 'width: 500px; height: 300px';
+    document.body.append(frame);
+  }, crossOriginURL);
+  await expect.poll(() => fixturePage.frames().some(frame => frame.url() === crossOriginURL)).toBe(true);
+  const parent = fixturePage.frames().find(frame => frame.url() === crossOriginURL);
+  await parent.waitForSelector('#cross-target');
+  const childURL = `${crossOriginURL}?inner`;
+  await parent.evaluate(url => {
+    const frame = document.createElement('iframe');
+    frame.id = 'same-origin-child';
+    frame.src = url;
+    document.body.append(frame);
+  }, childURL);
+  await expect.poll(() => fixturePage.frames().some(frame => frame.url() === childURL)).toBe(true);
+  const child = fixturePage.frames().find(frame => frame.url() === childURL);
+  await child.waitForSelector('#cross-target');
+  await child.locator('#cross-target').evaluate(el => { el.id = 'inner-cross-target'; });
+  await startPicking();
+  await clickElement(child.locator('#inner-cross-target'));
+  const payload = await waitFor(async () => {
+    const value = await fixtureLastPayload();
+    return value?.element.id === 'inner-cross-target' ? value : null;
+  }, 10000);
+  expect(payload).toBeTruthy();
+  expect(payload.frame.depth).toBe(1);
+  expect(payload.frame.chain[0].id).toBe('same-origin-child');
+  expect(payload.frame.crossOrigin).toBe(true);
+  await expect(extensionPage.locator('#di-boundary-warning')).toBeVisible();
+  await expect(extensionPage.locator('#di-boundary-warning')).toContainText('Cross-origin frame');
+});
+
+for (const frameKind of ['visible', 'hidden', 'nested', 'nested-hidden']) {
+  test(`action refuses a target in a ${frameKind} cross-origin frame`, async () => {
+    await fixturePage.goto(baseURL);
+    await fixturePage.bringToFront();
+    await fixturePage.frameLocator('#frame').locator('#inner').waitFor();
+    await fixturePage.evaluate(({ url, frameKind }) => {
+      const parentFrame = document.querySelector('#frame');
+      if (frameKind === 'nested-hidden') parentFrame.hidden = true;
+      const owner = frameKind.startsWith('nested') ? parentFrame.contentDocument : document;
+      const frame = owner.createElement('iframe');
+      frame.id = 'cross-frame';
+      frame.src = url;
+      if (frameKind === 'hidden') frame.style.display = 'none';
+      owner.body.append(frame);
+    }, { url: crossOriginURL, frameKind });
+    await expect.poll(() => fixturePage.frames().some((frame) => frame.url() === crossOriginURL)).toBe(true);
+    const crossFrame = fixturePage.frames().find((frame) => frame.url() === crossOriginURL);
+    await crossFrame.waitForSelector('#cross-target', { state: 'attached' });
+    await extensionPage.evaluate(() => {
+      document.getElementById('di-type').value = 'css';
+      document.getElementById('di-input').value = '#cross-target';
+      document.getElementById('di-click').click();
+    });
+    await expect(extensionPage.locator('#di-result')).toContainText(/cross-origin/i);
+    expect(await crossFrame.evaluate(() => window.crossClicks)).toBe(0);
+  });
+}
+
+test('action refuses a duplicate added after confirmation and before dispatch', async () => {
+  await fixturePage.goto(baseURL);
+  await fixturePage.bringToFront();
+  await fixturePage.frameLocator('#frame').locator('#inner').waitFor();
+  await fixturePage.evaluate(() => {
+    window.__lateClicks = 0;
+    document.addEventListener('click', () => window.__lateClicks++);
+  });
+  try {
+    await pauseActionProbe('#save', 'confirm');
+    await fixturePage.evaluate(() => {
+      const button = document.createElement('button');
+      button.id = 'save';
+      document.body.append(button);
+    });
+    await releaseActionProbe();
+    await expect(extensionPage.locator('#di-result')).toContainText(/matched 2 elements/i);
+    expect(await fixturePage.evaluate(() => window.__lateClicks)).toBe(0);
+    await expect(extensionPage.locator('#di-result')).not.toContainText('Clicked <button>');
+  } finally {
+    await restoreActionProbe();
+  }
+});
+
+for (const change of ['cross-origin duplicate', 'window switch']) {
+  test(`action refuses ${change} immediately before final injection`, async () => {
+    await fixturePage.goto(baseURL);
+    await fixturePage.bringToFront();
+    await fixturePage.evaluate((url) => {
+      window.__dispatchClicks = 0;
+      document.addEventListener('click', () => window.__dispatchClicks++);
+      const frame = document.createElement('iframe');
+      frame.src = url;
+      document.body.append(frame);
+    }, crossOriginURL);
+    await expect.poll(() => fixturePage.frames().some((frame) => frame.url() === crossOriginURL)).toBe(true);
+    const crossFrame = fixturePage.frames().find((frame) => frame.url() === crossOriginURL);
+    await crossFrame.waitForSelector('#cross-target');
+    let otherWindowId;
+    try {
+      await extensionPage.evaluate(() => {
+        const execute = chrome.scripting.executeScript.bind(chrome.scripting);
+        window.__actionExecute = execute;
+        window.__dispatchReady = false;
+        chrome.scripting.executeScript = async (request) => {
+          if (request.args?.[4] === true) {
+            window.__dispatchReady = true;
+            await new Promise((resolve) => { window.__releaseActionProbe = resolve; });
+          }
+          return execute(request);
+        };
+        document.getElementById('di-type').value = 'css';
+        document.getElementById('di-input').value = '#save';
+        document.getElementById('di-click').click();
+      });
+      await expect.poll(() => extensionPage.evaluate(() => window.__dispatchReady)).toBe(true);
+      if (change === 'cross-origin duplicate') {
+        await crossFrame.evaluate(() => {
+          const button = document.createElement('button');
+          button.id = 'save';
+          button.onclick = () => window.crossClicks++;
+          document.body.append(button);
+        });
+      } else {
+        otherWindowId = await extensionPage.evaluate(async (url) => (await chrome.windows.create({ url, focused: true })).id, baseURL);
+      }
+      await releaseActionProbe();
+      await expect(extensionPage.locator('#di-result')).toContainText(/changed/i);
+      expect(await fixturePage.evaluate(() => window.__dispatchClicks)).toBe(0);
+      expect(await crossFrame.evaluate(() => window.crossClicks)).toBe(0);
+      await expect(extensionPage.locator('#di-result')).not.toContainText('Clicked <button>');
+    } finally {
+      await restoreActionProbe();
+      await extensionPage.evaluate(() => { delete window.__dispatchReady; });
+      if (otherWindowId != null) await extensionPage.evaluate((id) => chrome.windows.remove(id), otherWindowId);
+      await fixturePage.bringToFront();
+    }
+  });
+}
+
+test('action reports unknown outcome if the dispatch response is lost after a click', async () => {
+  await fixturePage.goto(baseURL);
+  await fixturePage.bringToFront();
+  await fixturePage.evaluate(() => {
+    window.__dispatchClicks = 0;
+    document.getElementById('save').addEventListener('click', () => window.__dispatchClicks++);
+  });
+  try {
+    await extensionPage.evaluate(() => {
+      const execute = chrome.scripting.executeScript.bind(chrome.scripting);
+      window.__actionExecute = execute;
+      chrome.scripting.executeScript = async (request) => {
+        const result = await execute(request);
+        return request.args?.[4] === true ? [] : result;
+      };
+      document.getElementById('di-type').value = 'css';
+      document.getElementById('di-input').value = '#save';
+      document.getElementById('di-click').click();
+    });
+    await expect(extensionPage.locator('#di-result')).toContainText(/outcome unknown/i);
+    expect(await fixturePage.evaluate(() => window.__dispatchClicks)).toBe(1);
+  } finally {
+    await restoreActionProbe();
+  }
+});
+
+test('Type reports interruption after input replaces the field and skips later events', async () => {
+  await fixturePage.goto(baseURL);
+  await fixturePage.bringToFront();
+  await fixturePage.evaluate(() => {
+    const field = document.querySelector('#email');
+    window.__typedEvents = [];
+    for (const name of ['input', 'change', 'keyup']) {
+      field.addEventListener(name, () => {
+        window.__typedEvents.push(name);
+        if (name === 'input') field.replaceWith(field.cloneNode());
+      });
+    }
+  });
+  await extensionPage.evaluate(() => {
+    document.getElementById('di-type').value = 'css';
+    document.getElementById('di-input').value = '#email';
+    document.getElementById('di-type-text').value = 'example@example.test';
+    document.getElementById('di-type-action').click();
+  });
+  await expect(extensionPage.locator('#di-result')).toContainText(/typing interrupted/i);
+  await expect(extensionPage.locator('#di-status')).toContainText(/action interrupted/i);
+  expect(await fixturePage.evaluate(() => window.__typedEvents)).toEqual(['input']);
+});
+
+test('tester navigates real nodes across matching documents without narrowing action scope', async () => {
+  await fixturePage.goto(baseURL);
+  await fixturePage.bringToFront();
+  const child = fixturePage.frameLocator('#frame').locator('#inner');
+  await child.evaluate(el => el.classList.add('nav-example'));
+  await fixturePage.locator('#save').evaluate(el => el.classList.add('nav-example'));
+  const click = id => extensionPage.evaluate(id => document.getElementById(id).click(), id);
+  const result = extensionPage.locator('#di-result');
+  const marks = () => fixturePage.evaluate(() => [
+    document.querySelector('#save'), document.querySelector('#frame').contentDocument.querySelector('#inner')
+  ].map(el => Boolean(el.style.outline)));
+  try {
+    await extensionPage.evaluate(() => {
+      document.getElementById('di-all-frames').checked = false;
+      document.getElementById('di-type').value = 'css';
+      document.getElementById('di-input').value = '.nav-example';
+      document.getElementById('di-test').click();
+    });
+    await expect(result).toContainText('Valid CSS: 1 match');
+    await click('di-all-frames');
+    await click('di-test');
+    await expect(result).toContainText('2 matching documents');
+    expect(await marks()).toEqual([true, true]);
+    await click('di-next-match');
+    await expect(result).toContainText('selected match 2 of 2');
+    expect(await marks()).toEqual([false, true]);
+    await click('di-next-match');
+    await expect(result).toContainText('selected match 1 of 2');
+    expect(await marks()).toEqual([true, false]);
+    await click('di-prev-match');
+    await expect(result).toContainText('selected match 2 of 2');
+    expect(await marks()).toEqual([false, true]);
+    await click('di-click');
+    await expect(result).toContainText(/matched 2/i);
+    await child.evaluate(el => el.classList.remove('nav-example'));
+    await click('di-next-match');
+    await expect(result).toContainText('selected match 1 of 1');
+    expect(await marks()).toEqual([true, false]);
+    await expect(extensionPage.locator('#di-match-nav')).toHaveAttribute('hidden', '');
+  } finally {
+    await extensionPage.evaluate(() => {
+      document.getElementById('di-all-frames').checked = false;
+      document.getElementById('di-clear').click();
+    });
+  }
+});
+
+test('XPath tools fold exact ASCII text and review structural stability', async () => {
+  await fixturePage.goto(baseURL);
+  await fixturePage.bringToFront();
+  await extensionPage.evaluate(() => {
+    document.getElementById('di-fold-text').value = 'SAVE changes';
+    document.getElementById('di-fold').click();
+    document.getElementById('di-test').click();
+  });
+  await expect(extensionPage.locator('#di-result')).toContainText('Valid XPATH: 1 match');
+  expect(await fixturePage.locator('#save').evaluate(el => Boolean(el.style.outline))).toBe(true);
+  await extensionPage.evaluate(() => {
+    document.getElementById('di-input').value = '/html/body/button[1]';
+    document.getElementById('di-stability').click();
+  });
+  await expect(extensionPage.locator('#di-advice')).toContainText('Positional');
+});
+
+test('failed batch verification never exports or offers a unique decoy as a fix', async () => {
+  await startHealingExample();
+  await extensionPage.evaluate(() => {
+    const original = chrome.tabs.sendMessage.bind(chrome.tabs);
+    window.restoreProposal = () => { chrome.tabs.sendMessage = original; };
+    chrome.tabs.sendMessage = async (...args) => {
+      const response = await original(...args);
+      if (args[1].type === 'DI_FIX') return { ...response, fixed: '#email', locators: {} };
+      return response;
+    };
+  });
+  try {
+    await applyHealingFix();
+    const failed = extensionPage.locator('#di-heal-results .status-fix-failed');
+    await expect(failed).toContainText('could not be confirmed');
+    await expect(failed.locator('.heal-fix')).toHaveCount(0);
+    const downloading = extensionPage.waitForEvent('download');
+    await extensionPage.evaluate(() => document.getElementById('di-heal-json').click());
+    const report = JSON.parse(fs.readFileSync(await (await downloading).path(), 'utf8'));
+    expect(report.results.find(row => row.status === 'fix-failed').fixed).toBeNull();
+  } finally {
+    await extensionPage.evaluate(() => { window.restoreProposal(); delete window.restoreProposal; });
+  }
+});
+
+test('watch samples hidden and transient matches without highlighting and stops on edits', async () => {
+  await fixturePage.goto(baseURL);
+  await fixturePage.bringToFront();
+  const watch = extensionPage.locator('#di-watch');
+  const output = extensionPage.locator('#di-watch-result');
+  await extensionPage.evaluate(() => {
+    document.getElementById('di-input').value = '#transient-demo';
+    document.getElementById('di-type').value = 'css';
+    document.getElementById('di-watch').click();
+  });
+  await expect(output).toContainText('Now 0 matches');
+  await fixturePage.evaluate(() => {
+    const button = document.createElement('button');
+    button.id = 'transient-demo';
+    button.textContent = 'Temporary';
+    button.hidden = true;
+    document.body.append(button);
+  });
+  const target = fixturePage.locator('#transient-demo');
+  await expect(output).toContainText('Now 1 match, 0 visible');
+  await target.evaluate(node => { node.hidden = false; });
+  await expect(output).toContainText('Now 1 match, 1 visible');
+  expect(await target.evaluate(node => node.style.outline)).toBe('');
+  await target.evaluate(node => node.remove());
+  await expect(output).toContainText('Now 0 matches, 0 visible. Range 0–1. Peak visible 1.');
+  await extensionPage.evaluate(() => {
+    const input = document.getElementById('di-input');
+    input.value = '.rowbtn';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('di-fix').click();
+  });
+  await expect(watch).toHaveAttribute('aria-pressed', 'false');
+  await expect(output).toBeEmpty();
+  await expect(extensionPage.locator('#di-result')).toContainText('Multiple matches');
+  await expect(extensionPage.locator('#di-input')).toHaveValue('.rowbtn');
 });
 
 test('no page errors accumulated during the run', async () => {

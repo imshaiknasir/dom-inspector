@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Locator Gauntlet · Browser test bench</title>
+<link rel="stylesheet" href="bench.css">
+<script defer src="bench.js"></script>
+<script defer src="native.js"></script>
+<script defer src="tables.js"></script>
+<script defer src="widgets.js"></script>
+<script defer src="dynamic.js"></script>
+<script defer src="boundaries.js"></script>
+<script defer src="interactions.js"></script>
+<script defer src="adversarial.js"></script>
+</head>
+<body>
+<header>
+<div class="wrap">
+<div class="eyebrow">QA / 01 &nbsp; · &nbsp; Synthetic browser fixtures</div>
+<h1>Locator Gauntlet</h1>
+<p>Pick a target. Change its surroundings. Check whether the original locator still finds the same control.</p>
+<nav aria-label="Test stations">
+<a href="#native">01 Forms</a><a href="#tables">02 Grid</a><a href="#widgets">03 Widgets</a>
+<a href="#dynamic">04 Mutations</a><a href="#boundaries">05 Boundaries</a><a href="#interactions">06 Input lab</a>
+<a href="#adversarial">07 Decoys</a>
+</nav>
+</div>
+</header>
+<main class="wrap">
+<aside>
+<div class="row"><strong id="summary" role="status">Preparing fixtures…</strong>
+<button type="button" id="reset">Reset all stations</button></div>
+<p>Use synthetic data only. For a blind run leave the answer key closed. Check the count and each highlighted node. A hidden match can still be correct.</p>
+<details id="key"><summary>Answer key and live node check</summary>
+<p>Copy the query into either extension. Reveal outlines to compare with the expected nodes in teal. This checks the fixture itself, not extension output.</p>
+<label for="challenge">Challenge</label> <select id="challenge"></select>
+<pre id="query"></pre><button id="reveal">Reveal expected nodes</button>
+<button id="clear">Clear outlines</button>
+<output id="answer" aria-live="polite"></output>
+</details></aside>
+<section id="native"></section>
+<section id="tables"><h2>Moving records</h2></section>
+<section id="widgets"></section>
+<section id="dynamic"><h2>Live mutations</h2></section>
+<section id="boundaries"></section>
+<section id="interactions"></section>
+<section id="adversarial"></section>
+</main>
+</body></html>

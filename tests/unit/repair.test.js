@@ -195,7 +195,7 @@ test('repair: near-miss Playwright text, label and placeholder arguments', async
   const out = await page.evaluate(() => ({
     role: DI.repair.fix("page.getByRole('button', { name: 'Sav changes' })"),
     label: DI.repair.fix("page.getByLabel('Email adress')"),
-    placeholder: DI.repair.fix("page.getByPlaceholder('you@exampl.com')")
+    placeholder: DI.repair.fix("page.getByPlaceholder('yo@example.com')")
   }));
   assert.equal(out.role.ok, true);
   assert.equal(out.role.fixed, '#save');

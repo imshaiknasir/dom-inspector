@@ -243,3 +243,95 @@ test('css: attribute selectors preserve declared whitespace', async () => {
     assert.equal(row.resolves, true, row.selector);
   }
 });
+
+test('css: custom preferences include custom attributes and exclude configured attributes', async () => {
+  const out = await page.evaluate(() => {
+    const el = document.createElement('button');
+    el.id = 'preference-id'; el.className = 'preferred-class';
+    el.setAttribute('data-testid', 'old'); el.setAttribute('data-qa', 'chosen');
+    el.setAttribute('data-extra', 'extra'); document.body.append(el);
+    DI.preferences = { testId: 'data-qa', custom: ['data-extra', 'invalid]'], excluded: ['id', 'class', 'data-testid'] };
+    try { return DI.css.candidates(el); } finally { delete DI.preferences; el.remove(); }
+  });
+  assert.ok(out.some((c) => c.strategy === 'attr:data-qa' && c.count === 1));
+  assert.ok(out.some((c) => c.strategy === 'attr:data-extra' && c.count === 1));
+  assert.ok(!out.some((c) => /#preference-id|preferred-class|data-testid|invalid\]/.test(c.selector)));
+});
+
+test('css: configured value attribute does not expose editable input values', async () => {
+  const rows = await page.evaluate(() => {
+    const el = document.createElement('input');
+    el.setAttribute('value', 'private text');
+    document.body.append(el);
+    DI.preferences = { custom: ['value'] };
+    try { return DI.css.candidates(el); } finally { delete DI.preferences; el.remove(); }
+  });
+  assert.ok(!rows.some((row) => row.selector.includes('private text')));
+});
+
+test('css: attribute-free generation avoids target and ancestor attributes', async () => {
+  const result = await page.evaluate(() => {
+    const parent = document.createElement('section');
+    parent.id = 'ancestor-anchor';
+    parent.innerHTML = '<button id="target-anchor" class="target-class" data-testid="target-test">One</button><button>Two</button>';
+    document.body.append(parent);
+    const el = parent.firstElementChild;
+    try {
+      const rows = DI.css.candidates(el, { noAttributes: true });
+      return { rows, best: DI.css.best(el, { noAttributes: true }), resolves: rows.every((row) => [...document.querySelectorAll(row.selector)].includes(el)) };
+    } finally { parent.remove(); }
+  });
+  assert.ok(result.rows.length && result.best);
+  assert.ok(result.resolves);
+  assert.ok(result.rows.every((row) => !row.selector.includes('#') && !row.selector.includes('.') && !row.selector.includes('[')));
+});
+
+test('css: unique ancestor data anchors survive record reordering', async () => {
+  const result = await page.evaluate(() => {
+    const host = document.createElement('div');
+    host.innerHTML = '<div data-record="alpha"><button>Review</button></div>' +
+      '<div data-record="beta" data-token="secret"><button>Review</button></div>';
+    document.body.append(host);
+    const target = host.lastElementChild.firstElementChild;
+    try {
+      const best = DI.css.best(target);
+      host.prepend(host.lastElementChild);
+      const stillTarget = document.querySelectorAll(best.selector).length === 1 && document.querySelector(best.selector) === target;
+      const noAttrs = DI.css.candidates(target, { noAttributes: true });
+      DI.preferences = { excluded: ['data-record'] };
+      const excluded = DI.css.candidates(target);
+      return { best, stillTarget, noAttrs, excluded };
+    } finally { delete DI.preferences; host.remove(); }
+  });
+  assert.equal(result.best.strategy, 'ancestor-data');
+  assert.ok(result.stillTarget);
+  assert.ok(result.noAttrs.every(row => row.strategy !== 'ancestor-data'));
+  assert.ok(result.excluded.every(row => !row.selector.includes('data-record') && !row.selector.includes('data-token')));
+});
+
+test('css: automatic ancestor anchors skip sensitive names and values', async () => {
+  const rows = await page.evaluate(() => {
+    const host = document.createElement('div');
+    host.innerHTML = '<div data-full-name="alice" data-email="alice@example.test" data-ref="secret" data-key="abc123" data-record="beta"><button>Review</button></div>';
+    document.body.append(host);
+    try { return DI.css.candidates(host.querySelector('button')); }
+    finally { host.remove(); }
+  });
+  const anchors = rows.filter(row => row.strategy === 'ancestor-data').map(row => row.selector);
+  assert.ok(anchors.some(selector => selector.includes('data-record="beta"')));
+  assert.ok(anchors.every(selector => !/full-name|email|data-ref|data-key/.test(selector)));
+});
+
+test('css: padded IDs cannot accidentally target a different element', async () => {
+  const result = await page.evaluate(() => {
+    const el = document.createElement('button');
+    el.id = ' save ';
+    document.body.append(el);
+    const rows = DI.css.candidates(el);
+    const valid = rows.every(row => [...document.querySelectorAll(row.selector)].includes(el));
+    const unique = DI.css.best(el)?.count;
+    el.remove();
+    return { valid, unique };
+  });
+  assert.deepEqual(result, { valid: true, unique: 1 });
+});

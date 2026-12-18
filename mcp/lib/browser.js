@@ -1,12 +1,13 @@
 'use strict';
 
 /* Browser lifecycle and page setup for the DOM Inspector MCP server.
- * The extension's content modules are injected verbatim into every frame, so
+ * The extension's content modules are injected verbatim into accessible frames, so
  * locator generation, validation, and repair run against the real page. */
 
 const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
+const { launchChromium, sourcePolicy, socketAllowed } = require('./browser-policy');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 
@@ -30,38 +31,11 @@ const buildBundle = () => {
 
 const BUNDLE = buildBundle();
 
-const CHROME_CANDIDATES = [
-  '/usr/bin/google-chrome',
-  '/usr/bin/google-chrome-stable',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser'
-];
-
 let browserPromise = null;
-
-const launch = async () => {
-  const base = {
-    headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage']
-  };
-  const candidates = [];
-  if (process.env.DI_CHROME_PATH) candidates.push({ ...base, executablePath: process.env.DI_CHROME_PATH });
-  candidates.push(base);
-  for (const executablePath of CHROME_CANDIDATES) candidates.push({ ...base, executablePath });
-  let failure;
-  for (const candidate of candidates) {
-    try {
-      return await chromium.launch(candidate);
-    } catch (error) {
-      failure = error;
-    }
-  }
-  throw failure;
-};
 
 const getBrowser = async () => {
   if (!browserPromise) {
-    browserPromise = launch().then((browser) => {
+    browserPromise = launchChromium(chromium).then((browser) => {
       browser.on('disconnected', () => { browserPromise = null; });
       return browser;
     }).catch((error) => {
@@ -169,7 +143,7 @@ const waitForStableFrames = async (page, timeoutMs = 2000) => {
 
 const injectAllFrames = async (page) => {
   await waitForStableFrames(page);
-  for (const frame of page.frames()) await injectFrame(frame);
+  for (const frame of await usableFrames(page)) await injectFrame(frame);
 };
 
 const normalizeWaitUntil = (waitUntil) => {
@@ -178,29 +152,49 @@ const normalizeWaitUntil = (waitUntil) => {
 };
 
 /**
- * Open one isolated page from a URL or raw HTML, inject the shared modules in
- * every frame, and pass the page to `fn`. The context is always closed.
+ * Use a fresh browser context for state separation. Request routing reduces
+ * accidental access but cannot confine a hostile page or guarantee egress.
  */
 const withPage = async (input, fn) => {
+  const policy = sourcePolicy(input);
   const browser = await getBrowser();
   const context = await browser.newContext({
+    offline: policy.offline,
+    serviceWorkers: 'block',
+    acceptDownloads: false,
     viewport: {
       width: input.viewport && input.viewport.width ? input.viewport.width : 1280,
       height: input.viewport && input.viewport.height ? input.viewport.height : 800
     }
   });
-  const page = await context.newPage();
-  const timeout = input.timeoutMs || 15000;
-  page.setDefaultTimeout(timeout);
-  page.setDefaultNavigationTimeout(timeout);
   try {
-    if (input.url) {
-      await page.goto(input.url, { waitUntil: normalizeWaitUntil(input.waitUntil), timeout });
-    } else {
+    await context.route('**/*', route => policy.allows(route.request().url())
+      ? route.continue() : route.abort('blockedbyclient'));
+    await context.routeWebSocket('**/*', socket => {
+      if (socketAllowed(policy, socket.url())) socket.connectToServer();
+      else return socket.close();
+    });
+    const page = await context.newPage();
+    const timeout = input.timeoutMs || 15000;
+    page.setDefaultTimeout(timeout);
+    page.setDefaultNavigationTimeout(timeout);
+    const checkDestination = () => {
+      // Playwright can follow a redirect without another route callback.
+      // Check before analysis and again before returning any page data.
+      if (policy.offline ? page.url() !== 'about:blank' : !policy.allows(page.url())) {
+        throw new Error('Navigation left the allowed MCP source. No analysis returned.');
+      }
+    };
+    if (policy.offline) {
       await page.setContent(input.html, { waitUntil: normalizeWaitUntil(input.waitUntil), timeout });
+    } else {
+      await page.goto(policy.url, { waitUntil: normalizeWaitUntil(input.waitUntil), timeout });
     }
+    checkDestination();
     await injectAllFrames(page);
-    return await fn(page);
+    const result = await fn(page);
+    checkDestination();
+    return result;
   } finally {
     await context.close().catch(() => {});
   }
@@ -245,27 +239,15 @@ const findTarget = async (page, target) => {
   throw error;
 };
 
+// The page resolver walks accessible documents once. Calling it again
+// inside each frame would double-count matches found by its fallback.
 const verifyInPage = async (page, type, locator, maxMatches) => {
-  for (const frame of await usableFrames(page)) {
-    let result;
-    try {
-      result = await evaluateFrame(frame, ({ type: rawType, locator: rawLocator, maxMatches: max }) =>
-        globalThis.DIMCP.verify(rawType, rawLocator, max), { type, locator, maxMatches });
-    } catch (_) {
-      continue;
-    }
-    if (result && (result.count > 0 || result.error)) {
-      return { ...result, frame: frame === page.mainFrame() ? null : frame.url() };
-    }
-  }
+  const result = await evaluateFrame(page.mainFrame(), args =>
+    globalThis.DIMCP.verify(args.type, args.locator, args.maxMatches), { type, locator, maxMatches });
   return {
-    ok: false,
-    type: 'auto',
-    count: 0,
-    unique: false,
-    error: 'No elements matched',
-    matches: [],
-    frame: null
+    ...result,
+    scope: result.type === 'playwright' ? 'main-frame' : 'accessible-frames',
+    frame: result.unique ? result.matches[0]?.frame || null : null
   };
 };
 
@@ -318,6 +300,10 @@ const listInPage = async (page, selector, limit, includeHidden) => {
   return { total, elements, framesScanned, selector, errors };
 };
 
+const pageObjectInPage = async (page, formSelector, limit, includeHidden) =>
+  evaluateFrame(page.mainFrame(), args => globalThis.DIMCP.pageObject(args.formSelector, args.limit, args.includeHidden),
+    { formSelector, limit, includeHidden });
+
 module.exports = {
   ROOT,
   SOURCE_FILES,
@@ -328,5 +314,6 @@ module.exports = {
   findTarget,
   verifyInPage,
   healInPage,
-  listInPage
+  listInPage,
+  pageObjectInPage
 };

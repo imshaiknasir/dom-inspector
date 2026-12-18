@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Boundary outer frame</title></head>
+<body>
+  <main id="boundaries-frame-root">
+    <button id="boundaries-frame-button">Outer frame button</button>
+    <div id="boundaries-frame-shadow-host"></div>
+  </main>
+  <script>
+    const root = document.querySelector('#boundaries-frame-shadow-host').attachShadow({ mode: 'open' });
+    root.innerHTML = '<button id="boundaries-frame-shadow-button">Frame shadow button</button><iframe id="boundaries-nested-frame" title="Nested frame in frame shadow" src="boundaries-inner.html"></iframe>';
+    window.boundariesFrameReady = new Promise((resolve, reject) => {
+      const frame = root.querySelector('#boundaries-nested-frame');
+      frame.addEventListener('load', () => resolve(), { once: true });
+      frame.addEventListener('error', reject, { once: true });
+    });
+  </script>
+</body></html>

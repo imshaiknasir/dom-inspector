@@ -21,6 +21,7 @@ module.exports = defineConfig({
   retries: process.env.CI ? 1 : 0,
   use: {
     headless: true,
+    launchOptions: { chromiumSandbox: true },
     channel: 'chromium',
     trace: 'retain-on-failure'
   }

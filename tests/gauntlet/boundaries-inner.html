@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Boundary inner frame</title></head>
+<body>
+  <div id="boundaries-inner-host"></div>
+  <script>
+    const root = document.querySelector('#boundaries-inner-host').attachShadow({ mode: 'open' });
+    root.innerHTML = '<button id="boundaries-inner-button">Inner frame shadow button</button><slot></slot>';
+    const child = document.createElement('span');
+    child.id = 'boundaries-inner-slotted';
+    child.textContent = 'Inner slotted content';
+    document.querySelector('#boundaries-inner-host').append(child);
+  </script>
+</body></html>

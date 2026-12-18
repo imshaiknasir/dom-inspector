@@ -20,7 +20,7 @@ const installChromeStub = async (frame) => frame.evaluate(() => {
       onMessage: {
         addListener(listener) { window.__diListener = listener; }
       },
-      sendMessage() {}
+      sendMessage(message) { (window.__diMessages ||= []).push(message); }
     }
   };
   Object.defineProperty(window, 'chrome', { value: stub, configurable: true });
@@ -121,4 +121,100 @@ test('picker bridge: start and stop toggle picking state', async () => {
   const idle = await send(page, { type: 'DI_PING' });
   assert.equal(idle.response.value.picking, false);
   assert.equal(await page.evaluate(() => !!document.getElementById('di-picker-overlay')), false);
+});
+
+test('picker bridge: session cleanup ignores a delayed stop after restart', async () => {
+  await send(page, { type: 'DI_START', sessionId: 'first' });
+  await send(child, { type: 'DI_START', sessionId: 'first' });
+  await child.locator('#inner').click();
+  const messages = await child.evaluate(() => window.__diMessages);
+  assert.ok(messages.some((item) => item.type === 'DI_PICK_STOP_REQUEST' && item.sessionId === 'first'));
+  await send(page, { type: 'DI_START', sessionId: 'second' });
+  await send(page, { type: 'DI_STOP_SESSION', sessionId: 'first' });
+  assert.equal((await send(page, { type: 'DI_PING' })).response.value.picking, true);
+  await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+  assert.equal((await send(page, { type: 'DI_PING' })).response.value.picking, false);
+  assert.ok((await page.evaluate(() => window.__diMessages)).some((item) => item.type === 'DI_PICK_STOP_REQUEST' && item.sessionId === 'second' && item.reason === 'escape'));
+});
+
+test('picker bridge: reference picks finish even in continuous mode', async () => {
+  await send(child, { type: 'DI_START', sessionId: 'reference', continuous: true, mode: 'reference' });
+  await child.locator('#inner').click();
+  const messages = await child.evaluate(() => window.__diMessages);
+  assert.ok(messages.some((item) => item.type === 'DI_PICK_STOP_REQUEST' && item.sessionId === 'reference' && item.reason === 'reference'));
+  assert.ok(messages.some((item) => item.type === 'DI_REFERENCE'));
+  assert.equal(await child.evaluate(() => DI.picker.isActive()), false);
+});
+
+test('picker bridge: validation compares the live selected node by identity', async () => {
+  await send(child, { type: 'DI_START', sessionId: 'identity' });
+  await child.locator('#inner').click();
+  const payload = await child.evaluate(() => window.__diMessages.filter((item) => item.type === 'DI_ELEMENT').at(-1).payload);
+  assert.equal(typeof payload.pickId, 'string');
+  const included = await send(page, { type: 'DI_TEST', locatorType: 'css', value: '#inner', pickId: payload.pickId });
+  assert.equal(included.response.value.selection, 'included');
+  const different = await send(page, { type: 'DI_TEST', locatorType: 'css', value: '#save', pickId: payload.pickId });
+  assert.equal(different.response.value.selection, 'different');
+  for (const value of ['#missing-element', '[']) {
+    const none = await send(page, { type: 'DI_TEST', locatorType: 'css', value, pickId: payload.pickId });
+    assert.equal(none.response.value.selection, undefined);
+  }
+  const unknown = await send(page, { type: 'DI_TEST', locatorType: 'css', value: '#save', pickId: 'unknown' });
+  assert.equal(unknown.response.value.selection, undefined);
+  await child.evaluate(() => document.querySelector('#inner').remove());
+  const detached = await send(page, { type: 'DI_TEST', locatorType: 'css', value: '#save', pickId: payload.pickId });
+  assert.equal(detached.response.value.selection, 'detached');
+});
+
+test('picker bridge: unique decoys, stale proposals and replacement nodes cannot verify a fix', async () => {
+  const fix = async () => (await send(page, { type: 'DI_FIX', value: '#save' })).response.value.proposalId;
+  const verify = async (proposalId, value) => (await send(page, {
+    type: 'DI_TEST', locatorType: 'css', value, proposalId, aggregateFrames: true
+  })).response.value;
+  const first = await fix();
+  assert.ok(first);
+  assert.equal((await verify(first, '#save')).sameProposal, true);
+  const decoy = await verify(first, '#email');
+  assert.equal(decoy.count, 1);
+  assert.equal(decoy.sameProposal, false);
+  const second = await fix();
+  assert.equal((await verify(first, '#save')).sameProposal, false);
+  await page.evaluate(() => {
+    const button = document.querySelector('#save');
+    button.replaceWith(button.cloneNode(true));
+  });
+  const replaced = await verify(second, '#save');
+  assert.equal(replaced.count, 1);
+  assert.equal(replaced.sameProposal, false);
+});
+
+test('picker bridge: no-attribute preference also covers indexed XPath', async () => {
+  const payload = await page.evaluate(() => {
+    DI.preferences = { noAttributes: true };
+    try { return DI.picker.describe(document.querySelector('#save')); }
+    finally { delete DI.preferences; }
+  });
+  assert.ok(payload.css.best && payload.xpath.indexed);
+  assert.ok(payload.css.candidates.every(c => !/[#.\[]/.test(c.selector)));
+  assert.ok(payload.xpath.candidates.every(c => !c.xpath.includes('@')));
+  assert.doesNotMatch(payload.xpath.indexed.xpath, /@/);
+});
+
+test('picker bridge: an older scroll cannot supersede a newer clear', async () => {
+  const visualSession = 'test-panel';
+  await send(page, { type: 'DI_CLEAR', visualSession, visualRevision: 2 });
+  const stale = await send(page, { type: 'DI_TEST', locatorType: 'css', value: '#save',
+    highlight: true, matchIndex: 0, visualSession, visualRevision: 1 });
+  assert.equal(stale.response.value.error, 'Superseded highlight request');
+  assert.equal(await page.locator('#save').evaluate(node => node.style.outline), '');
+});
+
+test('picker bridge: hidden menus do not retain a right-click target for later copy', async () => {
+  await page.evaluate(() => {
+    DI.preferences = { hideMenus: true };
+    document.querySelector('#save').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+    delete DI.preferences;
+  });
+  const copy = await send(page, { type: 'DI_COPY_BEST' });
+  assert.equal(copy.response.value.error, 'No context element recorded');
 });

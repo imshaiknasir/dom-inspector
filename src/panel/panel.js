@@ -11,7 +11,6 @@
   const STORE_SETTINGS = "di:panel:settings";
   const STORE_SAVED = "di:panel:saved";
   const STORE_HISTORY = "di:panel:history";
-  const LAST_PICK_KEY = "di:lastPick";
 
   const DEFAULT_SETTINGS = {
     lang: "js",
@@ -33,7 +32,8 @@
     { key: "selenium", label: "Selenium", card: "di-selenium-card", rows: "di-selenium", meta: "di-selenium-meta", copy: "di-selenium-copy" },
     { key: "formats", label: "Cypress / JS / jQuery", card: "di-formats-card", rows: "di-formats", meta: "di-formats-meta", copy: "di-formats-copy" }
   ];
-  const EXTRA_CARDS = ["di-info-card", "di-tester-card", "di-heal-card", "di-saved-card"];
+  const EXTRA_CARDS = ["di-info-card", "di-tester-card", "di-heal-card", "di-saved-card",
+    "di-pom-card", "di-xpath-maintenance-card", "di-studio-card"];
   const SECTION_CARDS = GROUPS.map((group) => group.card).concat(EXTRA_CARDS);
 
   const DRIVER_PRESETS = {
@@ -67,11 +67,11 @@
     saved: [],
     savedFilter: "",
     savedBusy: false,
-    history: [],
     healRows: [],
     healBusy: false,
     healSeq: 0,
     actionBusy: false,
+    resetBusy: false,
     repairInjected: false,
     groups: { css: [], xpath: [], axes: [], pw: [], selenium: [], formats: [] },
     reference: null,
@@ -93,7 +93,6 @@
   /* ---------------------------------------------------------------- */
 
   const localStore = api && api.storage && api.storage.local;
-  const sessionStore = api && api.storage && api.storage.session;
 
   const readStore = async (key) => {
     if (localStore) {
@@ -104,7 +103,9 @@
     }
     try {
       const raw = localStorage.getItem(key);
-      return raw == null ? undefined : JSON.parse(raw);
+      const value = raw == null ? undefined : JSON.parse(raw);
+      if (key === "di:preferences" && value) delete value.sessionHistory;
+      return value;
     } catch (_) {
       return undefined;
     }
@@ -114,30 +115,38 @@
     if (localStore) {
       try {
         await localStore.set({ [key]: value });
-        return;
+        return true;
       } catch (_) { /* fall through */ }
     }
+    // A fallback copy of consent could disagree with other open panels.
+    if (key === "di:preferences") return false;
     try {
       localStorage.setItem(key, JSON.stringify(value));
-    } catch (_) { /* ignore */ }
+      // A failed Chrome write can leave an older, higher-priority value.
+      return !localStore;
+    } catch (_) { return false; }
   };
 
   const persistSettings = () => {
     if (state.settingsTimer) clearTimeout(state.settingsTimer);
     state.settingsTimer = setTimeout(() => {
       state.settingsTimer = null;
-      writeStore(STORE_SETTINGS, state.settings);
+      writeStore(STORE_SETTINGS, { ...state.settings, healText: "" });
     }, 180);
   };
 
-  const removeStore = async (key) => {
-    if (localStore && localStore.remove) {
-      try {
-        await localStore.remove(key);
-        return;
-      } catch (_) { /* fall through */ }
-    }
-    try { localStorage.removeItem(key); } catch (_) { /* ignore */ }
+  // Only extension pages can remove the old Web Storage fallback. The
+  // worker handles chrome.storage.local at installation and upgrade.
+  const clearLegacyPanelData = () => {
+    try {
+      localStorage.removeItem(STORE_HISTORY);
+      localStorage.removeItem("di:panel:focus");
+      const settings = JSON.parse(localStorage.getItem(STORE_SETTINGS));
+      if (settings?.healText) {
+        delete settings.healText;
+        localStorage.setItem(STORE_SETTINGS, JSON.stringify(settings));
+      }
+    } catch (_) { /* unavailable or malformed legacy data */ }
   };
 
   const scrollCardBelowHeader = (card, smooth) => {
@@ -167,15 +176,47 @@
     return target;
   };
 
-  const applyFocusRequest = async () => {
-    const focus = await readStore("di:panel:focus");
-    if (!focus || typeof focus !== "object") return;
-    if (Date.now() - (focus.at || 0) > 60000) {
-      removeStore("di:panel:focus");
-      return;
-    }
-    applyFocusPayload(focus, false);
-    removeStore("di:panel:focus");
+  // Only the side panel should consume popup requests. Wait for initial
+  // selection restoration before handling storage change notifications.
+  let focusReady = false;
+  let activation = 0;
+  let restoringTab = false;
+  const applyFocusRequest = async (smooth) => {
+    const session = api?.storage?.session;
+    const tabId = state.tabId;
+    if (!session || hasDevtools || !focusReady || restoringTab || tabId == null) return;
+    const revision = state.payloadSeq;
+    const turn = activation;
+    const sameTab = () => turn === activation && state.tabId === tabId;
+    const key = `di:panel:focus:${tabId}`;
+    try {
+      // Serialize the entire claim and display with popup writes. Otherwise
+      // remove() could delete a later request, or an old lookup could win.
+      await navigator.locks.request(key, async () => {
+        if (!sameTab() || await resolveTabId(true) !== tabId || !sameTab()) return;
+        const focus = (await session.get(key))[key];
+        if (!focus || !sameTab()) return;
+        // A new selection in this activation supersedes an older lookup.
+        // Consume it without inserting a stale locator on a later return.
+        const fresh = () => {
+          const age = Date.now() - focus.at;
+          return revision === state.payloadSeq && Number.isFinite(focus.at) && age >= 0 && age <= 60000;
+        };
+        let best;
+        if (fresh() && focus.target === "tester") {
+          const response = await api.runtime.sendMessage({ type: "DI_GET_LAST", tabId });
+          best = DIPickSummary.best(response?.payload);
+        }
+        // A tab switch during lookup leaves the request for the next
+        // activation. The worker invalidates it on navigation or close.
+        if (!sameTab() || await resolveTabId(true) !== tabId || !sameTab()) return;
+        if (fresh()) {
+          if (best) applyFocusPayload({ target: "tester", ...best }, smooth);
+          else if (focus.target === "heal") applyFocusPayload(focus, smooth);
+        }
+        await session.remove(key);
+      });
+    } catch (_) { /* focus is optional */ }
   };
 
   const sanitizeSaved = (list) => {
@@ -186,7 +227,7 @@
     for (const raw of list) {
       if (!raw || typeof raw !== "object") continue;
       const value = typeof raw.value === "string" ? raw.value : "";
-      if (!value) continue;
+      if (!value.trim()) continue;
       const type = typeof raw.type === "string" && raw.type ? raw.type : "css";
       const testType = ["css", "xpath", "playwright"].includes(raw.testType) ? raw.testType : null;
       const testValue = typeof raw.testValue === "string" && raw.testValue ? raw.testValue : null;
@@ -219,41 +260,36 @@
 
   const persistSaved = () => writeStore(STORE_SAVED, state.saved);
 
-  const recordHistory = (payload, topUrl) => {
-    const element = payload.element || {};
-    const css = payload.css && payload.css.best;
-    const xpath = payload.xpath && payload.xpath.best;
-    const playwrights = listOf(payload.playwright);
-    const playwright = playwrights.find((item) => item.count === 1) || playwrights[0];
-    if (!css && !xpath && !playwright) return;
-    const entry = {
-      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-      at: Date.now(),
-      url: topUrl || payload.url || "",
-      element: {
-        tag: element.tag || "",
-        id: element.id || "",
-        role: element.role || "",
-        accessibleName: element.accessibleName || "",
-        text: String(element.text || "").slice(0, 80)
-      },
-      css: css ? css.selector : null,
-      cssCount: css ? css.count : null,
-      xpath: xpath ? xpath.xpath : null,
-      xpathCount: xpath ? xpath.count : null,
-      playwright: playwright ? playwright.selector : null,
-      playwrightCount: playwright ? playwright.count : null
-    };
-    state.history = [entry].concat(state.history.filter((item) =>
-      !(item.url === entry.url && item.css === entry.css && item.xpath === entry.xpath)
-    )).slice(0, 12);
-    writeStore(STORE_HISTORY, state.history);
+  const recordHistory = (payload) => {
+    const item = DIPickSummary.recent(payload);
+    if (!item || !api?.storage?.session) return;
+    // Re-read both consent and entries under the same extension-origin
+    // lock used by Clear. Another panel may have disabled history meanwhile.
+    navigator.locks.request(STORE_HISTORY, async () => {
+      const data = await localStore.get("di:preferences");
+      if (data["di:preferences"]?.sessionHistory !== true || !preferences.keepHistory()) return;
+      const previous = (await api.storage.session.get(STORE_HISTORY))[STORE_HISTORY];
+      const entries = Array.isArray(previous) ? previous : [];
+      const history = [{ ...item, at: Date.now() }, ...entries.filter(entry =>
+        entry.type !== item.type || entry.value !== item.value
+      )].slice(0, 12);
+      await api.storage.session.set({ [STORE_HISTORY]: history });
+    }).catch(() => { /* Do not fall back to persistent storage. */ });
+  };
+
+  const clearHistory = async () => {
+    try {
+      await navigator.locks.request(STORE_HISTORY, () => api.storage.session.remove(STORE_HISTORY));
+      return true;
+    } catch (_) { return false; }
   };
 
   /* ---------------------------------------------------------------- */
   /* Messaging                                                        */
   /* ---------------------------------------------------------------- */
 
+  let tabResolveSeq = 0;
+  let panelWindowId = null;
   const resolveTabId = async (force) => {
     if (hasDevtools) {
       try {
@@ -266,15 +302,19 @@
     }
     if (!api || !api.tabs || !api.tabs.query) return state.tabId;
     if (!force && state.tabId != null) return state.tabId;
+    const resolveSeq = ++tabResolveSeq;
     const queries = [
-      { active: true, lastFocusedWindow: true },
-      { active: true, currentWindow: true }
+      { active: true, currentWindow: true },
+      { active: true, lastFocusedWindow: true }
     ];
     for (const query of queries) {
       try {
         const tabs = await api.tabs.query(query);
         if (tabs && tabs[0] && tabs[0].id != null) {
-          state.tabId = tabs[0].id;
+          if (resolveSeq === tabResolveSeq) {
+            state.tabId = tabs[0].id;
+            panelWindowId = tabs[0].windowId;
+          }
           return state.tabId;
         }
       } catch (_) { /* try next */ }
@@ -282,10 +322,41 @@
     return state.tabId;
   };
 
+  let pickerSessionId = null;
+  const visualSession = crypto.randomUUID();
+  let visualRevision = 0;
+  let hasHighlights = false;
+  let highlightedTab = null;
+  const invalidateHighlights = () => {
+    if (!hasHighlights) return;
+    hasHighlights = false;
+    const message = { type: "DI_CLEAR", visualSession, visualRevision: ++visualRevision };
+    // Activation may already have changed state.tabId. Clear the document
+    // that received the request, without sending any locator to the new tab.
+    if (highlightedTab != null) api.tabs.sendMessage(highlightedTab, message, { frameId: 0 }).catch(() => {});
+    highlightedTab = null;
+  };
   const sendToTab = async (message) => {
+    const origin = state.tabId;
+    const revision = state.payloadSeq;
+    const visual = message.type === "DI_CLEAR" || (message.type === "DI_TEST" && message.highlight);
+    if (visual) {
+      hasHighlights = message.type === "DI_TEST";
+      message = { ...message, visualSession, visualRevision: ++visualRevision };
+    }
     const tabId = await resolveTabId(true);
+    if (visual && message.visualRevision !== visualRevision) return;
+    if ((visual || message.type === "DI_TEST" || message.type === "DI_FIX" || message.type === "DI_SCAN_POM") &&
+        (revision !== state.payloadSeq || (origin != null && origin !== tabId))) {
+      throw new Error("Page changed. Check the locator again.");
+    }
     if (tabId == null) throw new Error("No active web page. Open a normal http(s) tab first.");
     if (!api || !api.tabs || !api.tabs.sendMessage) throw new Error("Tab messaging is unavailable in this context.");
+    if (message.type === "DI_START") {
+      pickerSessionId = `${Date.now()}-${Math.random()}`;
+      message = Object.assign({}, message, { sessionId: pickerSessionId });
+    }
+    if (visual) highlightedTab = message.highlight ? tabId : null;
     const response = await api.tabs.sendMessage(tabId, message);
     if (response === undefined) throw new Error("The page did not respond. Reload the page and try again.");
     return response;
@@ -429,8 +500,8 @@
   const detectType = (value) => {
     const v = String(value || "").trim();
     if (!v) return "css";
-    if (v.startsWith("page.") || v.startsWith("getBy") || v.startsWith("locator(") || v.includes(".locator(")) return "playwright";
-    if (v.startsWith("//") || v.startsWith("(/") || v.startsWith("./") || v.startsWith("(")) return "xpath";
+    if (/^(?:await\s+)?(?:page\.|getBy|locator\()/.test(v)) return "playwright";
+    if (v.startsWith("/") || v.startsWith("(/") || v.startsWith("./") || v.startsWith("(")) return "xpath";
     return "css";
   };
 
@@ -680,7 +751,23 @@
     badge.className = "pill count " + countTone(count);
     badge.textContent = countText(count);
     badge.title = countTitle(count);
+    const meta = badge.parentElement;
+    if (meta) {
+      for (const pill of meta.querySelectorAll(".pill:not(.count)")) {
+        if (pill.textContent === "unique" || pill.textContent === "no match") pill.remove();
+      }
+      if (count === 1) meta.appendChild(el("span", "pill ok", "unique"));
+      if (count === 0) meta.appendChild(el("span", "pill bad", "no match"));
+    }
   };
+
+  const selectionMessage = (response) => ({
+    included: "matches picked element",
+    different: "different element",
+    detached: "picked element detached"
+  })[response.selection] || "";
+  const selectionWarning = (response) => response.selection === "different" || response.selection === "detached";
+  const noMatches = (response) => response.error === "No elements matched";
 
   const isSaved = (row) => state.saved.some((entry) => entry.key === row.key);
 
@@ -766,6 +853,17 @@
     stats.textContent = rows.length ? `${rows.length} locators · ${uniqueCount(rows)} unique` : "";
   };
 
+  const disqualifiedRecommendations = new Set();
+  const disqualifyRecommendation = (row, badge) => {
+    disqualifiedRecommendations.add(row.key);
+    const wrapper = badge && badge.closest(".loc-row");
+    if (!wrapper) return;
+    wrapper.classList.remove("is-recommended");
+    for (const pill of wrapper.querySelectorAll(".loc-meta .pill.accent")) {
+      if (pill.textContent === "Recommended") pill.remove();
+    }
+  };
+
   const setRowCount = (row, count) => {
     row.count = count;
     const node = state.countNodes.get(row.key);
@@ -777,16 +875,24 @@
 
   const testRow = async (row, badge) => {
     if (!row.testType || !row.testValue) return;
+    resetNavigation();
+    clearTimeout(state.liveTimer);
     setStatus("Testing " + row.type + " locator…");
+    const sequence = ++state.liveSeq;
+    const selectionSeq = state.payloadSeq;
+    const pickId = state.payload && state.payload.pickId;
     try {
       const response = await sendToTab({
-        type: "DI_TEST", locatorType: row.testType, value: row.testValue, highlight: true
+        type: "DI_TEST", locatorType: row.testType, value: row.testValue, highlight: true, pickId
       });
+      if (sequence !== state.liveSeq || selectionSeq !== state.payloadSeq) return null;
       if (!response) throw new Error("No response from the page.");
       if (typeof response.count === "number") {
-        setRowCount(row, response.count);
-        if (badge) updateCountBadge(badge, response.count);
+        const count = response.error && !noMatches(response) ? null : response.count;
+        setRowCount(row, count);
+        if (badge) updateCountBadge(badge, count);
       }
+      if (response.count !== 1 || selectionWarning(response)) disqualifyRecommendation(row, badge);
       const savedEntry = state.saved.find((entry) => entry.key === row.key);
       if (savedEntry) {
         savedEntry.count = typeof response.count === "number" ? response.count : savedEntry.count;
@@ -794,20 +900,23 @@
         persistSaved();
         renderSaved();
       }
-      const tone = response.ok ? "ok" : "bad";
-      const message = response.ok
+      const tone = selectionWarning(response) ? "warn" : response.ok ? "ok" : "bad";
+      const identity = selectionMessage(response);
+      const message = (response.ok
         ? `Valid ${String(response.type || "").toUpperCase()}: ${response.count} match${response.count === 1 ? "" : "es"} · highlighted`
-        : `Invalid: ${response.error || "no match"}`;
+        : noMatches(response) ? "0 matches in the current page" : `Invalid: ${response.error || "invalid locator"}`)
+        + (identity ? " · " + identity : "");
       showResult(message, tone);
       setStatus(message, tone);
       const live = $("di-live-badge");
       if (live) {
         live.hidden = false;
         live.className = "pill live " + tone;
-        live.textContent = response.ok ? `${response.type} · ${response.count}` : "no match";
+        live.textContent = response.ok ? `${response.type} · ${response.count}` : noMatches(response) ? "0 matches" : "invalid";
       }
       return response;
     } catch (error) {
+      if (sequence !== state.liveSeq || selectionSeq !== state.payloadSeq) return null;
       const message = friendlyError(error);
       showResult(message, "bad");
       setStatus(message, "bad");
@@ -843,6 +952,9 @@
         || (state.payload && state.payload.url)
         || (await currentPageUrl());
       if (state.saved.some((entry) => entry.key === row.key)) return;
+      if (/[?#]|:\/\/[^/]*@/.test(pageUrl) && !window.confirm(
+        "Save this locator with the full page URL? It may contain sensitive details or access tokens. The URL stays in local storage and is included in saved JSON and CSV exports."
+      )) return;
       state.saved.unshift({
         id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
         key: row.key,
@@ -868,6 +980,13 @@
     const wrapper = el("div", "loc-row");
     if (row.isBest) wrapper.classList.add("is-best");
     if (isSaved(row)) wrapper.classList.add("is-saved");
+    const firstUniquePlaywright = row.scope === "Playwright" &&
+      (state.groups.pw || []).find(candidate => candidate.count === 1);
+    const recommended = !disqualifiedRecommendations.has(row.key) && row.count === 1 && (
+      ((row.scope === "CSS" || row.scope === "XPath") && row.isBest) ||
+      (firstUniquePlaywright && firstUniquePlaywright.key === row.key)
+    );
+    if (recommended) wrapper.classList.add("is-recommended");
 
     const main = el("div", "loc-main");
     const value = displayValue(row);
@@ -885,6 +1004,11 @@
     }
 
     if (row.label) meta.appendChild(el("span", "pill", row.label));
+    if (recommended) {
+      const recommendation = el("span", "pill accent", "Recommended");
+      recommendation.title = "First unique generated candidate for this selection. Retest to check the current page.";
+      meta.appendChild(recommendation);
+    }
     if (row.count === 1) meta.appendChild(el("span", "pill ok", "unique"));
     if (row.count === 0) meta.appendChild(el("span", "pill bad", "no match"));
     main.appendChild(meta);
@@ -892,10 +1016,30 @@
 
     const actions = el("div", "loc-actions");
     if (row.testable !== false && row.testType) {
-      actions.appendChild(iconButton("test", "Test & highlight", () => testRow(row, badge)));
+      const test = iconButton("test", "Test & highlight", () => testRow(row, badge));
+      if (recommended) { test.classList.add("loc-action-text"); test.appendChild(el("span", "", "Test & highlight")); }
+      actions.appendChild(test);
     }
     if (row.testType) {
       actions.appendChild(iconButton("edit", "Edit in tester", () => fillTester(row)));
+    }
+    if (row.scope === "Playwright" && !state.payload?.insights?.closed && !state.payload?.frame?.crossOrigin && DIPanel.validPlaywrightLocator(row.value)) {
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", "Add Playwright step");
+      select.title = "Add to test builder; actions requiring a value use the builder's Value field";
+      const placeholder = document.createElement("option");
+      placeholder.value = ""; placeholder.textContent = "Add step…"; select.appendChild(placeholder);
+      for (const [action, label] of [["click", "Click"], ["fill", "Fill"], ["press", "Press key"], ["hover", "Hover"], ["check", "Check"], ["uncheck", "Uncheck"], ["select", "Select option"], ["visible", "Assert visible"], ["hidden", "Assert hidden"], ["text", "Assert text"], ["value", "Assert value"], ["checked", "Assert checked"], ["enabled", "Assert enabled"], ["count", "Assert count"]]) {
+        const option = document.createElement("option"); option.value = action; option.textContent = label; select.appendChild(option);
+      }
+      const payload = state.payload;
+      select.addEventListener("change", () => {
+        const action = select.value; select.value = "";
+        if (!action || state.payload !== payload || payload?.insights?.closed || payload?.frame?.crossOrigin) return;
+        if (studio?.addPlaywrightStep(row.value, action, payload.testIdAttribute)) toast("Step added to test builder", "ok");
+        else toast("Could not add step; check the test builder", "bad");
+      });
+      actions.appendChild(select);
     }
     const saveButton = iconButton("star", "Save locator", () => toggleSaved(row));
     saveButton.dataset.saveKey = row.key;
@@ -903,13 +1047,15 @@
     if (isSaved(row)) saveButton.classList.add("is-saved");
     actions.appendChild(saveButton);
 
-    actions.appendChild(iconButton("copy", "Copy locator", async (button) => {
+    const copy = iconButton("copy", "Copy locator", async (button) => {
       const ok = await copyText(displayValue(row), "Copied locator");
       if (ok) {
         button.classList.add("success");
         setTimeout(() => button.classList.remove("success"), 900);
       }
-    }));
+    });
+    if (recommended) { copy.classList.add("loc-action-text"); copy.appendChild(el("span", "", "Copy")); }
+    actions.appendChild(copy);
     wrapper.appendChild(actions);
     return wrapper;
   };
@@ -997,6 +1143,7 @@
       "Text: " + (element.text || "—"),
       "Visible: " + (element.visible == null ? "—" : element.visible ? "yes" : "no")
     ];
+    if (payload.insights?.closed) lines.push("Closed shadow root — host locators only.");
     if (payload.reference) {
       const ref = payload.reference;
       lines.push("Reference: " + (ref.tag || "element") + (ref.id ? "#" + ref.id : ""));
@@ -1025,6 +1172,8 @@
     $("di-export").disabled = !payload;
     $("di-copy-all").disabled = !payload;
     if (!payload) {
+      $("di-info").textContent = "";
+      $("di-context").textContent = "";
       $("di-stats").textContent = "";
       return;
     }
@@ -1132,7 +1281,7 @@
 
   const snapshot = () => ({
     extension: "DOM Inspector",
-    version: "1.0.0",
+    version: "1.1.0",
     exportedAt: new Date().toISOString(),
     page: state.payload ? {
       url: state.payload.url,
@@ -1187,7 +1336,7 @@
 
   const syncResetButton = () => {
     const button = $("di-reset");
-    if (button) button.disabled = state.savedBusy || state.healBusy;
+    if (button) button.disabled = state.resetBusy || state.savedBusy || state.healBusy;
   };
 
   const renderSaved = () => {
@@ -1372,14 +1521,18 @@
     state.savedBusy = true;
     renderSaved();
     setStatus("Fixing saved locator…");
+    const revision = state.payloadSeq;
+    const tab = state.tabId;
+    const stale = () => revision !== state.payloadSeq || tab !== state.tabId;
     try {
       const pageUrl = await currentPageUrl();
+      if (stale()) return;
       if (!samePage(entry.url, pageUrl)) {
         setStatus("Fix refused: saved locator belongs to another page", "warn");
         return toast("Saved locator belongs to another page: " + entry.url, "bad");
       }
       const repair = await repairSelector(target.value);
-      if (!samePage(pageUrl, await currentPageUrl())) {
+      if (!samePage(pageUrl, await currentPageUrl()) || stale()) {
         setStatus("Fix stopped: the page changed.", "warn");
         return toast("Fix stopped: the page changed.", "warn");
       }
@@ -1396,29 +1549,8 @@
         setStatus("Fix failed", "bad");
         return;
       }
-      const candidates = [];
-      const seen = new Set();
-      const addCandidate = (value, type) => {
-        if (!value || seen.has(value)) return;
-        seen.add(value);
-        candidates.push({ value, type: type || detectType(value) });
-      };
-      addCandidate(repair.fixed, repair.type);
-      const locators = repair.locators || {};
-      addCandidate(locators.css, "css");
-      addCandidate(locators.xpath, "xpath");
-      addCandidate(locators.playwright, "playwright");
-      let verified = null;
-      let verifyError = "";
-      for (const candidate of candidates) {
-        const result = await healVerify(candidate.value);
-        if (result && result.ok && result.count === 1) {
-          verified = { value: candidate.value, type: result.type || candidate.type };
-          break;
-        }
-        if (result && result.error && !verifyError) verifyError = result.error;
-      }
-      if (!samePage(pageUrl, await currentPageUrl())) {
+      const { verified, verifyError } = await verifyProposal(repair);
+      if (!samePage(pageUrl, await currentPageUrl()) || stale()) {
         setStatus("Fix stopped: the page changed.", "warn");
         return toast("Fix stopped: the page changed.", "warn");
       }
@@ -1453,6 +1585,7 @@
       toast("Saved locator fixed", "ok");
       setStatus("Fixed saved locator · 1 match", "ok");
     } catch (error) {
+      if (stale()) return;
       const live = state.saved.find((item) => item.id === entry.id);
       if (live) {
         live.error = friendlyError(error);
@@ -1624,6 +1757,9 @@
       const type = typeof raw.type === "string" && raw.type ? raw.type : "css";
       const testType = ["css", "xpath", "playwright"].includes(raw.testType) ? raw.testType : null;
       const testValue = typeof raw.testValue === "string" && raw.testValue ? raw.testValue : null;
+      if (Object.values(raw).some(field => typeof field === "string" && field.length > 8192)) {
+        throw new Error("Imported fields must contain at most 8,192 characters.");
+      }
       const canonical = type + "::" + (testValue || raw.value);
       const key = typeof raw.key === "string" && raw.key ? raw.key : canonical;
       if (existing.has(key) || existing.has(canonical)) continue;
@@ -1733,6 +1869,7 @@
     state.savedBusy = true;
     renderSaved();
     try {
+      if (file.size > 2 * 1024 * 1024) throw new Error("Choose a JSON or CSV file under 2 MiB.");
       const text = (await file.text()).replace(/^\uFEFF/, "");
       const isCsv = /\.csv$/i.test(file.name || "") || (!/^\s*[\[{]/.test(text) && text.includes(","));
       if (isCsv) importSavedCsvText(text);
@@ -1754,6 +1891,10 @@
   const exportSavedPom = () => {
     const entries = state.saved.filter((entry) => savedTestTarget(entry));
     if (!entries.length) return toast("Save a testable locator first", "bad");
+    if (entries.some(entry => {
+      const target = savedTestTarget(entry);
+      return target.type === "playwright" && !DIPanel.validPlaywrightLocator(String(target.value));
+    })) return toast("Remove unsupported Playwright expressions before exporting a page object", "bad");
     const ok = download(`dom-inspector-page-locators-${stamp()}.js`, "text/javascript", pomSource());
     toast(ok ? "POM snippet exported" : "Download failed", ok ? "ok" : "bad");
   };
@@ -1910,16 +2051,78 @@
     setStatus("Picker stopped.");
   };
 
+  // A watch reads the existing tester scope. Keep only numeric observations
+  // in this panel and never queue a second sample behind a slow page.
+  let watch = null;
+  const stopWatch = (message = "") => {
+    if (watch) {
+      clearTimeout(watch.timer);
+      clearTimeout(watch.deadline);
+      watch = null;
+    }
+    $("di-watch").setAttribute("aria-pressed", "false");
+    $("di-watch").textContent = "Watch for 15 seconds";
+    $("di-watch-result").textContent = message;
+  };
+  const toggleWatch = () => {
+    if (watch) return stopWatch("Stopped. " + watch.summary);
+    const value = $("di-input").value.trim();
+    if (!value) return stopWatch("Enter a locator first.");
+    const request = { type: "DI_TEST", locatorType: $("di-type").value, value,
+      aggregateFrames: $("di-all-frames").checked, highlight: false, diagnostics: true };
+    const run = watch = { summary: "Waiting for the first sample." };
+    $("di-watch").setAttribute("aria-pressed", "true");
+    $("di-watch").textContent = "Stop watching";
+    $("di-watch-result").textContent = run.summary;
+    const finish = () => stopWatch("Finished. " + run.summary);
+    run.deadline = setTimeout(finish, 15000);
+    let low = Infinity, high = 0, peakVisible = 0, unknown = false;
+    let samples = 0, changes = 0, previousCount = null;
+    const sample = async () => {
+      try {
+        const result = await sendToTab(request);
+        if (watch !== run) return;
+        if (!result || (!result.ok && !noMatches(result))) return stopWatch(result?.error || "No page response.");
+        if (previousCount !== null && previousCount !== result.count) changes++;
+        previousCount = result.count;
+        samples++;
+        low = Math.min(low, result.count);
+        high = Math.max(high, result.count);
+        if (result.count && result.visible == null) unknown = true;
+        peakVisible = Math.max(peakVisible, result.visible || 0);
+        const visible = result.count ? result.visible ?? "unknown" : 0;
+        const summary = `Now ${result.count} match${result.count === 1 ? "" : "es"}, ${visible} visible. Range ${low}–${high}. Peak visible ${unknown ? "unknown" : peakVisible}. ${samples} sample${samples === 1 ? "" : "s"}; ${changes} count change${changes === 1 ? "" : "s"}.`;
+        if (summary !== run.summary) $("di-watch-result").textContent = run.summary = summary;
+        run.timer = setTimeout(sample, 500);
+      } catch (error) {
+        if (watch === run) stopWatch(friendlyError(error));
+      }
+    };
+    sample();
+  };
+  let scrollIndex = 0;
+  const resetNavigation = () => {
+    stopWatch();
+    scrollIndex = 0;
+    $("di-match-nav").hidden = true;
+  };
   const clearHighlights = async () => {
+    resetNavigation();
+    const sequence = ++state.liveSeq;
     try {
       await sendToTab({ type: "DI_CLEAR" });
+      if (sequence !== state.liveSeq) return;
       showResult("Highlights cleared.");
     } catch (error) {
+      if (sequence !== state.liveSeq) return;
       showResult(friendlyError(error), "bad");
     }
   };
 
   const scheduleLiveTest = () => {
+    resetNavigation();
+    invalidateHighlights();
+    $("di-advice").textContent = "";
     if (state.liveTimer) clearTimeout(state.liveTimer);
     const input = $("di-input");
     const badge = $("di-live-badge");
@@ -1929,6 +2132,7 @@
       state.liveSeq += 1;
       return;
     }
+    state.liveSeq += 1;
     state.liveTimer = setTimeout(() => runLiveTest(value), 420);
   };
 
@@ -1940,11 +2144,11 @@
     badge.className = "pill live";
     badge.textContent = "checking…";
     try {
-      const response = await sendToTab({ type: "DI_TEST", locatorType: type, value, highlight: false });
+      const response = await sendToTab({ type: "DI_TEST", locatorType: type, value, highlight: false, aggregateFrames: $("di-all-frames").checked });
       if (sequence !== state.liveSeq) return;
       if (!response) throw new Error("No response from the page.");
       badge.className = "pill live " + (response.ok ? "ok" : "bad");
-      badge.textContent = response.ok ? `${response.type} · ${response.count}` : "invalid";
+      badge.textContent = response.ok ? `${response.type} · ${response.count}` : response.error === "No elements matched" ? "0 matches" : "invalid";
       badge.title = response.ok
         ? `${response.count} match${response.count === 1 ? "" : "es"}`
         : response.error || "Invalid locator";
@@ -1956,7 +2160,10 @@
     }
   };
 
-  const testInput = async () => {
+  const testInput = async (direction = 0) => {
+    const navButtons = [$("di-prev-match"), $("di-next-match")];
+    if (direction && navButtons[0].disabled) return;
+    if (!direction) resetNavigation();
     const value = $("di-input").value.trim();
     if (!value) {
       showResult("Enter a locator first.", "bad");
@@ -1964,28 +2171,64 @@
       return;
     }
     if (state.liveTimer) clearTimeout(state.liveTimer);
-    state.liveSeq += 1;
+    const sequence = ++state.liveSeq;
     const type = $("di-type").value;
+    const selectionSeq = state.payloadSeq;
+    const pickId = state.payload && state.payload.pickId;
     try {
-      const response = await sendToTab({ type: "DI_TEST", locatorType: type, value, highlight: true });
+      const request = { type: "DI_TEST", locatorType: type, value, highlight: true, diagnostics: true, pickId };
+      request.aggregateFrames = $("di-all-frames").checked;
+      if (direction) {
+        request.matchIndex = scrollIndex + direction;
+        for (const button of navButtons) button.disabled = true;
+      }
+      const response = await sendToTab(request);
+      if (sequence !== state.liveSeq || selectionSeq !== state.payloadSeq) return;
       if (!response) throw new Error("No response from the page.");
-      const tone = response.ok ? "ok" : "bad";
-      showResult(response.ok
-        ? `Valid ${String(response.type || "").toUpperCase()}: ${response.count} match${response.count === 1 ? "" : "es"} · highlighted`
-        : `Invalid ${String(response.type || "").toUpperCase()} locator: ${response.error || "no match"}`, tone);
-      setStatus(response.ok ? `${response.count} match${response.count === 1 ? "" : "es"} · highlighted` : "No match", tone);
+      // A broader tester scope must not rewrite the picked root's badges.
+      const aggregate = request.aggregateFrames && response.type !== "playwright";
+      for (const row of aggregate ? [] : allRows()) {
+        if (row.testValue === value && row.testType === response.type) {
+          if (typeof response.count === "number") {
+            setRowCount(row, response.error && !noMatches(response) ? null : response.count);
+          }
+          if (response.count !== 1 || selectionWarning(response)) {
+            const node = state.countNodes.get(row.key);
+            disqualifyRecommendation(row, node && node.badge);
+          }
+        }
+      }
+      const tone = selectionWarning(response) ? "warn" : response.ok ? (response.count === 1 ? "ok" : "warn") : "bad";
+      const identity = selectionMessage(response);
+      const scope = aggregate ? " · same-origin scope · " + (response.documents || 0) + " matching documents"
+        : response.inFrame ? " · " + response.documents + " frame" + (response.documents === 1 ? "" : "s") : "";
+      scrollIndex = response.matchIndex ?? 0;
+      $("di-match-nav").hidden = !response.ok || response.count < 2;
+      const position = response.matchIndex != null ? " · selected match " + (scrollIndex + 1) + " of " + response.count
+        : response.count > 500 ? " · first 500" : "";
+      const visible = response.visible == null ? "" : " · " + response.visible + " visible";
+      const message = (response.ok
+        ? `Valid ${String(response.type || "").toUpperCase()}: ${response.count} match${response.count === 1 ? "" : "es"} · highlighted${position}${scope}${visible}`
+        : noMatches(response) ? "0 matches in the current page" : `Invalid ${String(response.type || "").toUpperCase()} locator: ${response.error || "invalid locator"}`)
+        + (identity ? " · " + identity : "");
+      showResult(message, tone);
+      setStatus(message, tone);
       const badge = $("di-live-badge");
       badge.hidden = false;
       badge.className = "pill live " + tone;
-      badge.textContent = response.ok ? `${response.type} · ${response.count}` : "no match";
+      badge.textContent = response.ok ? `${response.type} · ${response.count}` : noMatches(response) ? "0 matches" : "invalid";
     } catch (error) {
+      if (sequence !== state.liveSeq || selectionSeq !== state.payloadSeq) return;
       const message = friendlyError(error);
       showResult(message, "bad");
       setStatus(message, "bad");
+    } finally {
+      if (direction) for (const button of navButtons) button.disabled = false;
     }
   };
 
   const fixInput = async () => {
+    resetNavigation();
     const input = $("di-input");
     const value = input.value.trim();
     if (!value) {
@@ -1997,32 +2240,43 @@
       clearTimeout(state.liveTimer);
       state.liveTimer = null;
     }
-    state.liveSeq += 1;
+    const sequence = ++state.liveSeq;
+    const revision = state.payloadSeq;
+    const current = () => sequence === state.liveSeq && revision === state.payloadSeq;
     const button = $("di-fix");
     button.disabled = true;
     showResult("Finding a stable fix…");
     setStatus("Repairing locator…");
     try {
       const response = await sendToTab({ type: "DI_FIX", value });
+      if (!current()) return;
       if (!response || !response.ok || !response.fixed) {
         const message = response && response.error ? response.error : "No matching element found";
         showResult("Could not fix: " + message, "bad");
         setStatus("Fix failed", "bad");
         return;
       }
-      input.value = response.fixed;
-      const type = response.type || detectType(response.fixed);
+      const { verified, verifyError } = await verifyProposal(response);
+      if (!current()) return;
+      if (!verified) {
+        showResult(verifyError || "No unique fix verified for the proposed element. Review matches before replacing.", "warn");
+        setStatus("Fix needs review", "warn");
+        return;
+      }
+      input.value = verified.value;
+      const type = verified.type;
       $("di-type").value = ["css", "xpath", "playwright"].includes(type) ? type : "auto";
       const label = String(type).toUpperCase();
-      if (response.repaired === false) {
-        showResult(`Already valid ${label}: ${response.fixed}`, "ok");
+      if (response.repaired === false && verified.value === value) {
+        showResult(`Already valid ${label}: ${verified.value}`, "ok");
         setStatus("Locator is already valid", "ok");
       } else {
-        showResult(`Fixed ${label}: ${response.fixed}`, "ok");
+        showResult(`Fixed ${label}: ${verified.value}`, "ok");
         setStatus("Fixed locator", "ok");
       }
       await testInput();
     } catch (error) {
+      if (!current()) return;
       const message = friendlyError(error);
       showResult("Fix failed: " + message, "bad");
       setStatus("Fix failed", "bad");
@@ -2058,36 +2312,108 @@
       return toast("Enter text to type first", "bad");
     }
     const type = $("di-type").value;
+    const revision = state.payloadSeq;
+    const originalTab = state.tabId;
+    const testId = preferences.testId();
+    let switched = false;
+    let authorize;
+    let submitted = false;
+    const unknown = () => {
+      if (current()) showResult("Action outcome unknown. Check the page before retrying.", "warn");
+      else toast("Previous action outcome unknown. Check the original page before retrying.", "warn");
+      if (current()) setStatus("Action outcome unknown", "warn");
+    };
+    const onFocus = () => { switched = true; };
+    const onActivation = ({ windowId }) => {
+      if (panelWindowId == null || windowId === panelWindowId) switched = true;
+    };
+    const current = () => state.payloadSeq === revision && state.tabId === originalTab &&
+      $("di-input").value.trim() === value && $("di-type").value === type &&
+      (kind !== "type" || $("di-type-text").value === text) && preferences.testId() === testId;
+    const refuse = (message) => {
+      showResult(message, "warn");
+      setStatus("Action did not run", "warn");
+    };
+    const changed = "Page, target or active window changed. Check the locator and retry.";
     setActionBusy(true);
     showResult("Running " + kind + "…");
     try {
+      api.windows.onFocusChanged.addListener(onFocus);
+      api.tabs.onActivated.addListener(onActivation);
       const tabId = await resolveTabId(true);
-      if (tabId == null) return toast("No active web page", "bad");
-      const probe = await api.scripting.executeScript({
-        target: { tabId, allFrames: true },
-        func: pageAction,
-        args: [kind, type, value, text, false]
+      if (!current()) return;
+      if (tabId == null) return refuse("No active web page");
+      const activeWindow = async () => {
+        const win = await api.windows.getLastFocused();
+        if (!win.focused || (panelWindowId != null && win.id !== panelWindowId)) return null;
+        const [tab] = await api.tabs.query({ active: true, windowId: win.id });
+        return tab?.id === tabId ? win.id : null;
+      };
+      const windowId = await activeWindow();
+      if (!current()) return;
+      if (switched || windowId == null) return refuse(changed);
+      // Playwright starts at the page. CSS and XPath count each accessible
+      // frame group once. Never send text to type to non-target documents.
+      const isPlaywright = (type === "auto" ? detectType(value) : type) === "playwright";
+      const token = crypto.randomUUID();
+      const inject = (target, phase) => api.scripting.executeScript({
+        target, func: pageAction,
+        args: [kind, isPlaywright ? "playwright" : type, value, phase === true && kind === "type" ? text : "", phase, testId, token, null, phase === true]
       });
-      const hit = (probe || []).find((entry) => entry && entry.result && entry.result.matched > 0);
-      if (!hit) {
+      const scope = { tabId, allFrames: !isPlaywright };
+      const probe = await inject(scope, false);
+      if (!current()) return;
+      const count = (entries) => entries.reduce((sum, entry) => sum + entry.result.matched, 0);
+      const incomplete = (entries) => !entries?.length || entries.some(entry =>
+        !entry.documentId || !Number.isInteger(entry.result?.matched) ||
+        (entry.result.error && entry.result.error !== "No elements matched"));
+      if (isPlaywright && probe?.[0]?.result?.error?.startsWith("Unsupported action locator.")) {
+        return refuse(probe[0].result.error);
+      }
+      if (incomplete(probe)) return refuse("Could not verify the locator in all responding documents. Check the locator or reload.");
+      const total = count(probe);
+      if (!total) {
         showResult("No elements matched — nothing to " + kind + ".", "bad");
         setStatus("No elements matched", "warn");
         return;
       }
-      const run = await api.scripting.executeScript({
-        target: { tabId, frameIds: [hit.frameId] },
-        func: pageAction,
-        args: [kind, type, value, text, true]
-      });
-      const result = run && run[0] ? run[0].result : null;
-      if (!result) {
-        showResult("The action returned no result.", "bad");
-        setStatus("Action did not run", "bad");
-        return;
+      if (total !== 1) return refuse(`Locator matched ${total} elements. Refine it to one before acting.`);
+      const hit = probe.find(entry => entry.result.matched === 1);
+      if (hit.frameId !== 0 || hit.result.unverifiedFrame) {
+        return refuse("Cannot verify the embedding chain of a cross-origin frame. Open the target page directly to act.");
       }
+      // An isolated script in the pinned document requests permission once
+      // it actually starts. Respond only to this attempt and this document.
+      let requested = false;
+      const approve = async () => {
+        if (switched || !current()) return false;
+        if (scope.allFrames) {
+          const confirmation = await inject(scope, "confirm");
+          if (incomplete(confirmation) || count(confirmation) !== 1 ||
+              !confirmation.some(entry => entry.documentId === hit.documentId && entry.result.matched === 1)) return false;
+        }
+        return await activeWindow() === windowId && current() && !switched;
+      };
+      authorize = (message, sender, respond) => {
+        if (message?.type !== "DI_AUTHORIZE_ACTION" || message.token !== token ||
+            sender.tab?.id !== tabId || sender.frameId !== 0 ||
+            sender.documentId !== hit.documentId || requested) return;
+        requested = true;
+        approve().then(approved => respond({ approved }), () => respond({ approved: false }));
+        return true;
+      };
+      const focused = await activeWindow();
+      if (!current()) return;
+      if (switched || focused !== windowId) return refuse(changed);
+      api.runtime.onMessage.addListener(authorize);
+      submitted = true;
+      const run = await inject({ tabId, documentIds: [hit.documentId] }, true);
+      const result = run?.[0]?.result;
+      if (!current() || typeof result?.performed !== "boolean") return unknown();
       if (!result.performed) {
-        showResult(result.error || `Matched ${result.matched} element(s), but the action did not run.`, "warn");
-        setStatus("Action did not run", "warn");
+        showResult(result.partial ? (result.error || "Action interrupted.") + " Check the page for effects." :
+          result.error || `Matched ${result.matched} element(s), but the action did not run.`, "warn");
+        setStatus(result.partial ? "Action interrupted" : "Action did not run", "warn");
         return;
       }
       const labels = { click: "Clicked", hover: "Hovered", type: "Typed into" };
@@ -2095,11 +2421,16 @@
       showResult(`${label} <${result.tag}> · ${result.matched} match${result.matched === 1 ? "" : "es"} · ${result.url}`, "ok");
       setStatus(`${label} <${result.tag}>`, "ok");
     } catch (error) {
+      if (submitted) return unknown();
+      if (!current()) return;
       const message = friendlyError(error);
       showResult("Action failed: " + message, "bad");
       setStatus("Action failed", "bad");
       toast(message, "bad");
     } finally {
+      if (authorize) api.runtime.onMessage.removeListener(authorize);
+      api.windows?.onFocusChanged?.removeListener(onFocus);
+      api.tabs.onActivated.removeListener(onActivation);
       setActionBusy(false);
     }
   };
@@ -2166,6 +2497,7 @@
     many: "not unique",
     broken: "broken",
     fixed: "fixed",
+    suggestion: "review suggestion",
     "fix-failed": "fix failed"
   };
 
@@ -2174,16 +2506,42 @@
     many: "warn",
     broken: "bad",
     fixed: "accent",
+    suggestion: "warn",
     "fix-failed": "bad"
   };
 
-  const healVerify = async (value) => {
-    const response = await sendToTab({ type: "DI_TEST", locatorType: "auto", value, highlight: false });
+  const healVerify = async (value, proposalId) => {
+    const response = await sendToTab({ type: "DI_TEST", locatorType: "auto", value, highlight: false, aggregateFrames: true, proposalId });
     if (!response) throw new Error("No response from the page.");
     return response;
   };
 
+  const verifyProposal = async (repair, allowSuggestion = false) => {
+    const revision = state.payloadSeq;
+    const tab = state.tabId;
+    if (repair.ambiguous && !allowSuggestion) {
+      return { verified: null, verifyError: "Multiple matches. Pick the intended element before replacing this locator." };
+    }
+    const locators = repair.locators || {};
+    const candidates = new Set([repair.fixed, locators.css, locators.xpath, locators.playwright]);
+    let verifyError = "";
+    for (const value of candidates) {
+      if (!value || !repair.proposalId) continue;
+      const result = await healVerify(value, repair.proposalId);
+      if (revision !== state.payloadSeq || tab !== state.tabId) return { verified: null, verifyError: "Selection or tab changed." };
+      if (result.ok && result.count === 1 && result.sameProposal) {
+        return { verified: { value, type: result.type || detectType(value) } };
+      }
+      if (result.count === 1) verifyError = "The proposed target changed or could not be confirmed.";
+      else if (!verifyError && result.error) verifyError = result.error;
+    }
+    return { verified: null, verifyError };
+  };
+
   const repairSelector = async (value) => {
+    const revision = state.payloadSeq;
+    const tab = state.tabId;
+    const stale = () => revision !== state.payloadSeq || tab !== state.tabId;
     try {
       const response = await sendToTab({ type: "DI_FIX", value });
       if (response && typeof response === "object" &&
@@ -2191,35 +2549,39 @@
         return response;
       }
     } catch (_) { /* fall back to direct scripting */ }
+    if (stale()) throw new Error("Selection or tab changed.");
     if (!api || !api.scripting || !api.scripting.executeScript) {
       return { ok: false, error: "Scripting API unavailable in this context" };
     }
     const tabId = await resolveTabId(true);
+    if (stale() || tabId !== tab) throw new Error("Selection or tab changed.");
     if (tabId == null) return { ok: false, error: "No active web page" };
     const repairFn = (selector) => {
       try {
         const DI = globalThis.DI;
-        if (!DI || !DI.repair || typeof DI.repair.fix !== "function") {
+        if (!DI || !DI.repair || typeof DI.repair.propose !== "function") {
           return { ok: false, error: "Repair engine unavailable" };
         }
-        return DI.repair.fix(selector);
+        return DI.repair.propose(selector);
       } catch (error) {
         return { ok: false, error: String(error && error.message ? error.message : error) };
       }
     };
     const run = async () => {
+      if (stale()) throw new Error("Selection or tab changed.");
       const results = await api.scripting.executeScript({
-        target: { tabId, allFrames: true }, func: repairFn, args: [value]
+        target: { tabId, frameIds: [0] }, func: repairFn, args: [value]
       });
       const usable = (results || []).map((entry) => entry && entry.result).filter(Boolean);
       return usable.find((entry) => entry.ok) || usable[0] || null;
     };
     try {
       let result = await run();
+      if (stale()) throw new Error("Selection or tab changed.");
       if ((!result || /repair engine unavailable/i.test(result.error || "")) && !state.repairInjected) {
         state.repairInjected = true;
         await api.scripting.executeScript({
-          target: { tabId, allFrames: true },
+          target: { tabId, frameIds: [0] },
           files: [
             "src/content/util.js",
             "src/content/css.js",
@@ -2245,6 +2607,8 @@
     const unique = rows.filter((row) => row.status === "ok").length;
     const many = rows.filter((row) => row.status === "many").length;
     const fixed = rows.filter((row) => row.status === "fixed").length;
+    const suggestions = rows.filter((row) => row.status === "suggestion").length;
+    if (suggestions) parts.push(`${suggestions} for review`);
     const broken = rows.filter((row) => row.status === "broken" || row.status === "fix-failed").length;
     if (unique) parts.push(`${unique} unique`);
     if (many) parts.push(`${many} not unique`);
@@ -2320,12 +2684,15 @@
       node.appendChild(head);
       node.appendChild(el("code", "heal-selector", row.original));
       if (row.error) node.appendChild(el("div", "heal-note bad", row.error));
-      if (row.fixed) {
+      if (row.review) node.appendChild(el("div", "heal-note", row.review));
+      if (row.fixed || row.suggestion) {
         const fix = el("div", "heal-fix");
-        fix.appendChild(el("code", "heal-selector", row.fixed));
+        const candidate = row.fixed || row.suggestion;
+        const label = row.suggestion ? "suggestion" : "fixed locator";
+        fix.appendChild(el("code", "heal-selector", candidate));
         const fixActions = el("div", "heal-fix-actions");
-        fixActions.appendChild(iconButton("copy", "Copy fixed locator", () => copyText(row.fixed, "Copied fixed locator")));
-        fixActions.appendChild(iconButton("edit", "Use fix in tester", () => useHealValue(row.fixed, row.fixedType || detectType(row.fixed))));
+        fixActions.appendChild(iconButton("copy", "Copy " + label, () => copyText(candidate, "Copied " + label)));
+        fixActions.appendChild(iconButton("edit", row.suggestion ? "Review suggestion in tester" : "Use fix in tester", () => useHealValue(candidate, row.fixedType || detectType(candidate))));
         fix.appendChild(fixActions);
         node.appendChild(fix);
       }
@@ -2340,8 +2707,9 @@
   };
 
   const checkAllHeal = async () => {
-    const lines = $("di-heal-input").value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const lines = globalThis.DIPanel.parseHealInput($("di-heal-input").value);
     if (!lines.length) return toast("Paste at least one selector", "bad");
+    if (lines.length > 500) return toast("Check up to 500 locators at a time", "bad");
     const sequence = ++state.healSeq;
     state.healBusy = true;
     state.healRows = lines.map((line, index) => ({
@@ -2383,6 +2751,7 @@
     }
     if (sequence !== state.healSeq) return;
     const endPage = await currentPageUrl();
+    if (sequence !== state.healSeq) return;
     if (!samePage(pageUrl, endPage)) {
       state.healRows = [];
       state.healBusy = false;
@@ -2416,43 +2785,22 @@
       renderHeal();
       try {
         const repair = await repairSelector(row.original);
+        if (sequence !== state.healSeq) return;
         if (!repair || !repair.ok) {
           row.status = "fix-failed";
           row.error = (repair && repair.error) || "No matching element found.";
           renderHeal();
           continue;
         }
-        const candidates = [];
-        const seen = new Set();
-        const addCandidate = (value, type) => {
-          if (!value || seen.has(value)) return;
-          seen.add(value);
-          candidates.push({ value, type: type || detectType(value) });
-        };
-        addCandidate(repair.fixed, repair.type);
-        const locators = repair.locators || {};
-        addCandidate(locators.css, "css");
-        addCandidate(locators.xpath, "xpath");
-        addCandidate(locators.playwright, "playwright");
-        if (!candidates.length) {
-          row.status = "fix-failed";
-          row.error = "No candidate fix was produced.";
-          renderHeal();
-          continue;
-        }
         row.score = repair.score || null;
         row.element = repair.element || null;
-        let verified = null;
-        let verifyError = "";
-        for (const candidate of candidates) {
-          const result = await healVerify(candidate.value);
-          if (result && result.ok && result.count === 1) {
-            verified = { value: candidate.value, type: result.type || candidate.type };
-            break;
-          }
-          if (result && result.error && !verifyError) verifyError = result.error;
-        }
-        if (verified) {
+        const { verified, verifyError } = await verifyProposal(repair, true);
+        if (verified && (repair.ambiguous || row.count > 1)) {
+          row.status = "suggestion";
+          row.suggestion = verified.value;
+          if (repair.ambiguous) row.count = repair.count;
+          row.review = "First-match suggestion for an ambiguous locator. Verify the intended element before use.";
+        } else if (verified) {
           row.fixed = verified.value;
           row.fixedType = verified.type;
           row.type = verified.type;
@@ -2460,8 +2808,8 @@
           row.status = "fixed";
           row.error = null;
         } else {
-          row.fixed = candidates[0].value;
-          row.fixedType = candidates[0].type;
+          row.fixed = null;
+          row.fixedType = null;
           row.status = "fix-failed";
           row.error = verifyError
             ? "No unique fix verified: " + verifyError
@@ -2475,6 +2823,7 @@
     }
     if (sequence !== state.healSeq) return;
     const endPage = await currentPageUrl();
+    if (sequence !== state.healSeq) return;
     if (!samePage(pageUrl, endPage)) {
       state.healRows = [];
       state.healBusy = false;
@@ -2485,7 +2834,8 @@
     state.healBusy = false;
     renderHeal();
     const fixed = state.healRows.filter((row) => row.status === "fixed").length;
-    setStatus(`Healed ${fixed} selector${fixed === 1 ? "" : "s"}.`, fixed ? "ok" : "warn");
+    const review = state.healRows.some(row => row.suggestion);
+    setStatus(`Healed ${fixed} selector${fixed === 1 ? "" : "s"}.` + (review ? " Review ambiguous suggestions separately." : ""), fixed && !review ? "ok" : "warn");
   };
 
   const healReport = () => {
@@ -2494,6 +2844,8 @@
       lines.push(`#${row.index} [${HEAL_LABELS[row.status] || row.status}] ${row.original}`);
       if (typeof row.count === "number") lines.push(`  matches: ${row.count}`);
       if (row.error) lines.push(`  note: ${row.error}`);
+      if (row.review) lines.push(`  review: ${row.review}`);
+      if (row.suggestion) lines.push(`  suggestion: ${row.suggestion}`);
       if (row.fixed) lines.push(`  fix (${row.fixedType || detectType(row.fixed)}): ${row.fixed}`);
     }
     return lines.join("\n").trim();
@@ -2508,6 +2860,8 @@
     error: row.error || null,
     fixed: row.fixed || null,
     fixedType: row.fixedType || null,
+    review: row.review || null,
+    suggestion: row.suggestion || null,
     score: row.score || null,
     element: row.element || null
   }));
@@ -2521,13 +2875,13 @@
 
   const exportHealCsv = () => {
     if (!state.healRows.length) return toast("Check selectors first", "bad");
-    const header = ["index", "original", "status", "count", "type", "error", "fixed", "fixedType", "score", "elementTag", "elementId"];
+    const header = ["index", "original", "status", "count", "type", "error", "fixed", "fixedType", "score", "elementTag", "elementId", "review", "suggestion"];
     const lines = [header.join(",")];
     for (const row of healExportRows()) {
       lines.push([
         row.index, row.original, row.status, row.count, row.type,
         row.error, row.fixed, row.fixedType, row.score,
-        row.element ? row.element.tag : "", row.element ? row.element.id : ""
+        row.element ? row.element.tag : "", row.element ? row.element.id : "", row.review, row.suggestion
       ].map(csvCell).join(","));
     }
     const ok = download(`dom-inspector-healing-${stamp()}.csv`, "text/csv", lines.join("\r\n"));
@@ -2549,7 +2903,9 @@
   /* Render all                                                       */
   /* ---------------------------------------------------------------- */
 
+  let preferences, maintenance, autocomplete, studio;
   const renderAll = () => {
+    preferences?.render(state.payload);
     state.countNodes = new Map();
     state.groups = buildGroups(state.payload);
     renderInfo();
@@ -2640,10 +2996,14 @@
     syncExpandLabel();
   };
 
-  const resetSettings = () => {
+  const resetSettings = async () => {
+    if (state.resetBusy) return;
     if (state.savedBusy || state.healBusy) {
       return toast("Wait for the current check to finish", "bad");
     }
+    state.resetBusy = true;
+    syncResetButton();
+    const preferenceReset = preferences.reset();
     const wasContinuous = state.settings.continuous;
     state.settings = Object.assign({}, DEFAULT_SETTINGS, { collapsed: {} });
     state.filter = "";
@@ -2654,17 +3014,46 @@
     state.healRows = [];
     state.healSeq += 1;
     $("di-filter").value = "";
-    persistSettings();
+    clearTimeout(state.settingsTimer);
+    state.settingsTimer = null;
+    const settingsReset = writeStore(STORE_SETTINGS, state.settings);
     applySettings();
     renderAll();
     if (state.picking && wasContinuous && state.pickMode === "element") {
       sendToTab({ type: "DI_START", continuous: false }).catch(() => {});
     }
-    toast("Panel settings reset");
+    const [{ saved, cleared }, settingsSaved] = await Promise.all([preferenceReset, settingsReset]);
+    state.resetBusy = false;
+    syncResetButton();
+    const failures = [];
+    if (!saved) failures.push("preferences could not be saved. History may still be enabled in other panels or after reopening");
+    if (!settingsSaved) failures.push("panel settings may revert on reload");
+    if (!cleared) failures.push("history cleanup failed. Restart Chrome to clear session entries");
+    const message = failures.length ? "Reset incomplete — " + failures.join(". ") + "." : "Panel settings reset";
+    const tone = failures.length ? "bad" : "ok";
+    $("di-pref-status").textContent = message;
+    setStatus(message, tone);
+    toast(message, tone);
+  };
+
+  const clearTester = () => {
+    invalidateHighlights();
+    resetNavigation();
+    $("di-fold-text").value = "";
+    $("di-advice").textContent = "";
+    clearTimeout(state.liveTimer);
+    state.liveTimer = null;
+    state.liveSeq += 1;
+    $("di-input").value = "";
+    $("di-type").value = "auto";
+    $("di-type-text").value = "";
+    $("di-live-badge").hidden = true;
+    showResult("No locator tested on this page yet.");
   };
 
   const handlePayload = (payload, restored, senderTabId, senderTopUrl) => {
     if (!payload) return;
+    disqualifiedRecommendations.clear();
     const previous = state.payload;
     const previousTab = state.payloadTabId;
     const previousTop = state.payloadTopUrl;
@@ -2674,6 +3063,9 @@
       (!senderTopUrl && previous ? previous.url !== payload.url : false)
     );
     state.payload = payload;
+    autocomplete.setSelection(payload);
+    invalidateHighlights();
+    resetNavigation();
     state.payloadSeq += 1;
     if (senderTabId != null) state.payloadTabId = senderTabId;
     if (senderTopUrl) state.payloadTopUrl = senderTopUrl;
@@ -2681,17 +3073,14 @@
     state.previousPayload = pageChanged ? null : (!restored && previous ? previous : null);
     state.autoCounted = new Set();
     if (!state.settings.continuous) state.picking = false;
-    if (!restored) recordHistory(payload, senderTopUrl);
+    if (!restored) {
+      if (preferences.keepHistory() && !payload.insights?.closed) recordHistory(payload);
+      if (!payload.insights?.closed) maintenance.onSelection(payload);
+    }
     if (pageChanged) {
       state.reference = null;
       state.repairInjected = false;
-      if (state.liveTimer) {
-        clearTimeout(state.liveTimer);
-        state.liveTimer = null;
-      }
-      state.liveSeq += 1;
-      const live = $("di-live-badge");
-      if (live) live.hidden = true;
+      clearTester();
     }
     if (pageChanged && (state.healRows.length || state.healBusy)) {
       state.healRows = [];
@@ -2703,7 +3092,9 @@
     const rows = allRows();
     const element = payload.element || {};
     const head = `${element.tag || "element"}${element.id ? "#" + element.id : ""}`;
-    if (restored) {
+    if (payload.insights?.closed) {
+      setStatus("Closed shadow root — only the host " + head + " is accessible.", "warn");
+    } else if (restored) {
       setStatus("Restored last picked element: " + head, "ok");
     } else if (state.settings.continuous) {
       setStatus(`${head} captured · ${rows.length} locator${rows.length === 1 ? "" : "s"} · keep picking…`, "ok");
@@ -2713,19 +3104,13 @@
   };
 
   const restoreLast = async () => {
-    const response = await runtimeSend({ type: "DI_GET_LAST" });
-    if (response && response.payload) {
-      if (!state.payload) handlePayload(response.payload, true);
+    const selectionSeq = state.payloadSeq;
+    const tabId = await resolveTabId(true);
+    if (selectionSeq !== state.payloadSeq) return false;
+    const response = await runtimeSend({ type: "DI_GET_LAST", tabId });
+    if (response && response.payload && tabId === state.tabId && selectionSeq === state.payloadSeq) {
+      if (!state.payload) handlePayload(response.payload, true, tabId, response.url);
       return true;
-    }
-    if (sessionStore) {
-      try {
-        const data = await sessionStore.get(LAST_PICK_KEY);
-        if (data && data[LAST_PICK_KEY]) {
-          if (!state.payload) handlePayload(data[LAST_PICK_KEY], true);
-          return true;
-        }
-      } catch (_) { /* ignore */ }
     }
     return false;
   };
@@ -2918,13 +3303,34 @@
 
     $("di-input").addEventListener("input", scheduleLiveTest);
     $("di-input").addEventListener("keydown", (event) => {
+      if (event.defaultPrevented) return;
       if (event.key === "Enter") {
         event.preventDefault();
         testInput();
       }
     });
+    $("di-all-frames").addEventListener("change", () => {
+      scheduleLiveTest();
+      showResult("Scope changed. Test again to refresh highlights.");
+    });
+    $("di-watch").addEventListener("click", toggleWatch);
     $("di-type").addEventListener("change", scheduleLiveTest);
-    $("di-test").addEventListener("click", testInput);
+    $("di-test").addEventListener("click", () => testInput());
+    $("di-prev-match").addEventListener("click", () => testInput(-1));
+    $("di-next-match").addEventListener("click", () => testInput(1));
+    $("di-fold").addEventListener("click", () => {
+      try {
+        fillTester({ testType: "xpath", testValue: DIPanel.caseInsensitiveXPath($("di-fold-text").value) });
+        $("di-advice").textContent = "Full text includes descendants. Check for matching ancestors.";
+      } catch (error) { $("di-advice").textContent = error.message; }
+    });
+    $("di-stability").addEventListener("click", () => {
+      const value = $("di-input").value.trim();
+      const type = $("di-type").value;
+      $("di-advice").textContent = (type === "xpath" || (type === "auto" && detectType(value) === "xpath"))
+        ? "Heuristic review — " + DIPanel.xpathStabilityAdvice(value).join(" ")
+        : "Enter an XPath in the tester first.";
+    });
     $("di-fix").addEventListener("click", fixInput);
     $("di-clear").addEventListener("click", () => {
       if (state.liveTimer) {
@@ -2933,6 +3339,8 @@
       }
       state.liveSeq += 1;
       $("di-input").value = "";
+      $("di-advice").textContent = "";
+      $("di-fold-text").value = "";
       $("di-live-badge").hidden = true;
       clearHighlights();
     });
@@ -2948,8 +3356,11 @@
 
     $("di-heal-input").addEventListener("input", (event) => {
       state.settings.healText = event.target.value;
-      persistSettings();
-      syncHealButtons();
+      // A report belongs to exactly the text that was checked.
+      state.healSeq += 1;
+      state.healBusy = false;
+      state.healRows = [];
+      renderHeal();
     });
     $("di-heal-check").addEventListener("click", checkAllHeal);
     $("di-heal-fix").addEventListener("click", fixBrokenHeal);
@@ -2964,6 +3375,10 @@
 
     if (api && api.storage && api.storage.onChanged) {
       api.storage.onChanged.addListener((changes, area) => {
+        if (area === "session") {
+          const key = `di:panel:focus:${state.tabId}`;
+          if (changes[key] && changes[key].newValue) applyFocusRequest(true);
+        }
         if (area !== "local") return;
         if (changes[STORE_SAVED]) {
           const next = sanitizeSaved(changes[STORE_SAVED].newValue);
@@ -2972,22 +3387,6 @@
             renderSaved();
             refreshSaveButtons();
           }
-        }
-        if (changes[STORE_HISTORY]) {
-          const next = changes[STORE_HISTORY].newValue;
-          state.history = Array.isArray(next)
-            ? next.filter((entry) => entry && entry.at && (entry.css || entry.xpath || entry.playwright))
-            : [];
-        }
-        if (changes["di:panel:focus"]) {
-          const focus = changes["di:panel:focus"].newValue;
-          if (!focus || typeof focus !== "object") return;
-          if (Date.now() - (focus.at || 0) > 60000) {
-            removeStore("di:panel:focus");
-            return;
-          }
-          applyFocusPayload(focus, true);
-          removeStore("di:panel:focus");
         }
       });
     }
@@ -3012,7 +3411,7 @@
     $("di-saved-clear").addEventListener("click", clearSaved);
 
     document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape") return;
+      if (event.defaultPrevented || event.key !== "Escape") return;
       if (state.picking) {
         event.preventDefault();
         stopPicker();
@@ -3021,13 +3420,58 @@
       }
     });
 
+    const clearPageSelection = () => {
+      autocomplete.setSelection(null);
+      clearTester();
+      maintenance.resetPage();
+      studio.resetPage();
+      state.payload = null;
+      state.payloadTabId = null;
+      state.payloadTopUrl = "";
+      state.previousPayload = null;
+      state.reference = null;
+      state.payloadSeq += 1;
+      state.healSeq += 1;
+      state.healRows = [];
+      state.healBusy = false;
+      state.picking = false;
+      renderAll();
+      updatePickerUi();
+      setStatus("Page changed — pick an element.");
+    };
+    if (api && api.tabs) {
+      if (!hasDevtools && api.tabs.onActivated) api.tabs.onActivated.addListener(({ tabId, windowId }) => {
+        if (panelWindowId != null && windowId !== panelWindowId) return;
+        const turn = ++activation;
+        tabResolveSeq += 1;
+        state.tabId = tabId;
+        restoringTab = true;
+        clearPageSelection();
+        // A session write while the tab was inactive will not fire again.
+        // Retry only after restoring this activation, including rapid A→B→A.
+        restoreLast().catch(() => {}).finally(() => {
+          if (turn !== activation) return;
+          restoringTab = false;
+          if (state.tabId === tabId) applyFocusRequest(false);
+        });
+      });
+      if (api.tabs.onUpdated) api.tabs.onUpdated.addListener((tabId, change) => {
+        if (tabId === state.tabId && (change.status === "loading" || change.url)) clearPageSelection();
+      });
+    }
+
     if (api && api.runtime && api.runtime.onMessage) {
       api.runtime.onMessage.addListener((message, sender) => {
         if (!message || !message.type) return undefined;
         const senderTab = sender && sender.tab && sender.tab.id;
-        if (senderTab != null) {
-          if (hasDevtools && state.tabId != null && senderTab !== state.tabId) return undefined;
-          state.tabId = senderTab;
+        if (senderTab != null && senderTab !== state.tabId) return undefined;
+        if (message.type === "DI_PICK_STOP_REQUEST") {
+          if (pickerSessionId == null || pickerSessionId === message.sessionId) {
+            state.picking = false;
+            updatePickerUi();
+            if (message.reason === "escape") setStatus("Picking stopped.");
+          }
+          return undefined;
         }
         if (message.type === "DI_REFERENCE" && message.payload) {
           state.reference = message.payload;
@@ -3064,7 +3508,7 @@
     merged.continuous = !!merged.continuous;
     merged.driverBase = merged.driverBase === "xpath" ? "xpath" : "css";
     merged.driver = typeof merged.driver === "string" ? merged.driver : "";
-    merged.healText = typeof merged.healText === "string" ? merged.healText : "";
+    merged.healText = ""; // Never restore pasted scripts from earlier versions.
     merged.strategy = ["all", "id", "attr", "class", "text", "path", "semantic", "other"].includes(merged.strategy)
       ? merged.strategy : "all";
     merged.collapsed = merged.collapsed && typeof merged.collapsed === "object"
@@ -3078,18 +3522,44 @@
 
   const init = async () => {
     try {
+      clearLegacyPanelData();
       const storedSettings = await readStore(STORE_SETTINGS);
       if (storedSettings && typeof storedSettings === "object") {
         state.settings = sanitizeSettings(storedSettings);
+        if (storedSettings.healText) await writeStore(STORE_SETTINGS, state.settings);
       }
       const storedSaved = await readStore(STORE_SAVED);
       if (Array.isArray(storedSaved)) state.saved = sanitizeSaved(storedSaved);
-      const storedHistory = await readStore(STORE_HISTORY);
-      if (Array.isArray(storedHistory)) {
-        state.history = storedHistory.filter((entry) => entry && entry.at && (entry.css || entry.xpath || entry.playwright));
-      }
     } catch (_) { /* defaults are fine */ }
 
+    autocomplete = DIPanel.initAutocomplete();
+    const getPayload = () => state.payload;
+    preferences = await DIPanel.initPreferences({
+      getPayload, readStore, writeStore, copyText, clearHistory, autocomplete
+    });
+    if (!preferences.keepHistory()) await clearHistory();
+    maintenance = DIPanel.initMaintenance({
+      getPayload, copyText, toast,
+      scanPage: includeNested => sendToTab({ type: "DI_SCAN_POM", includeNested }),
+      testXPath: value => sendToTab({ type: "DI_TEST", locatorType: "xpath", value, highlight: false, aggregateFrames: true })
+    });
+    studio = DIPanel.initStudio(() => {
+      if (state.payload?.insights?.closed || state.payload?.frame?.crossOrigin) return null;
+      const row = state.payload?.playwright?.find(item => item.count === 1 && DIPanel.validPlaywrightLocator(item.selector));
+      return row ? { type: "playwright", locator: row.selector, testIdAttribute: state.payload.testIdAttribute } : null;
+    }, () => preferences.testId(), value => sendToTab({
+      type: "DI_TEST", locatorType: "playwright", value, highlight: false, recommend: true
+    }));
+    $("di-jump").addEventListener("change", event => {
+      const target = $(event.target.value);
+      if (!target) return;
+      event.target.value = "";
+      if (target.tagName === "DETAILS") target.open = true;
+      if (target.classList.contains("collapsed")) ensureExpanded(target.id);
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start" });
+    });
     bindEvents();
     applySettings();
     renderAll();
@@ -3097,6 +3567,7 @@
 
     const restored = await restoreLast();
     const alive = await pingTab();
+    focusReady = true;
     applyFocusRequest();
     if (!restored && !alive) {
       setStatus("Open an http(s) page, then pick an element.");

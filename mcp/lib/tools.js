@@ -8,10 +8,11 @@ const {
   findTarget,
   verifyInPage,
   healInPage,
-  listInPage
+  listInPage,
+  pageObjectInPage
 } = require('./browser');
 
-class ToolInputError extends Error {}
+const { ToolInputError } = require('./browser-policy');
 
 const waitUntil = z.enum(['load', 'domcontentloaded', 'networkidle', 'commit']).optional()
   .describe('Navigation readiness to wait for. Defaults to domcontentloaded.');
@@ -26,9 +27,9 @@ const viewport = z.object({
 
 const sourceShape = {
   url: z.string().min(1).optional()
-    .describe('Page URL to load in Chromium (http, https, file, or data). Provide url or html, not both.'),
+    .describe('Trusted HTTP(S) URL. Loopback only by default, subject to server origin policy. Provide url or html, not both.'),
   html: z.string().min(1).optional()
-    .describe('Raw HTML to load with page.setContent. Provide url or html, not both.'),
+    .describe('Trusted raw HTML loaded offline. Scripts can run. Provide url or html, not both.'),
   waitUntil,
   timeoutMs,
   viewport
@@ -79,6 +80,9 @@ const inputSchemas = {
   },
 
   list_elements: {
+    pageObject: z.object({
+      formSelector: z.string().min(1).optional().describe('CSS selector matching exactly one form in the top document; includes descendants only, not external form-associated controls. Omit for the whole page.')
+    }).optional().describe('Return a declarative page object of top-document light-DOM interactive elements using structural locators, which may change when the DOM layout changes.'),
     selector: z.string().min(1).optional()
       .describe('CSS selector to list. Defaults to common interactive controls.'),
     limit: z.number().int().min(1).max(200).optional()
@@ -207,12 +211,13 @@ const verifyLocator = async (input) => {
     unique: result.unique,
     error: result.error,
     frame: result.frame || null,
+    scope: result.scope,
     matches: result.matches,
     advice: result.unique
-      ? 'Unique: this locator is safe to use.'
+      ? 'Unique within the reported scope.'
       : result.count === 0
         ? 'No match: call generate_locators on the intended element or heal_locator on this value.'
-        : 'Non-unique: call heal_locator with an index to produce a unique locator.'
+        : 'Non-unique: check frame scope before using heal_locator. Its index is local to the resolving scope.'
   };
 };
 
@@ -237,29 +242,31 @@ const healedShape = (input, page, healed, verification) => {
     ? {
       locator: healed.fixed,
       type: verification.type,
+      scope: verification.scope,
       matchCount: verification.count,
       unique: verification.unique,
       error: verification.error
     }
     : null;
-  const ok = Boolean(healed && healed.ok && (!healed.fixed || (verified && verified.unique)));
-  const status = healed ? healed.status : 'not-found';
+  const ok = Boolean(healed && healed.ok && healed.fixed && verified && verified.unique);
+  const failedVerification = verified && !verified.unique;
+  const status = failedVerification ? 'not-unique' : healed ? healed.status : 'not-found';
   return {
     ok,
     status,
-    reason: healed ? healed.reason || null : 'no-result',
+    reason: failedVerification ? 'verification-failed' : healed ? healed.reason || null : 'no-result',
     source: describeSource(input),
     page,
     input: {
       locator: input.locator,
       type: healed && healed.previous ? healed.previous.type : typeOrAuto(input.type)
     },
-    previous: healed ? healed.previous || null : null,
+    previous: healed?.previous ? { ...healed.previous, scope: 'repair-search' } : null,
     fixed: healed ? healed.fixed || null : null,
     selectedIndex: healed && Number.isInteger(healed.selectedIndex) ? healed.selectedIndex : null,
     choice: healed ? healed.choice || null : null,
     verified,
-    error: healed ? healed.error || null : null,
+    error: failedVerification ? verified.error || "Replacement is ambiguous across the verified scope." : healed ? healed.error || null : null,
     element: healed && healed.analysis ? healed.analysis.element : null,
     ...formatAnalysis(healed && healed.analysis),
     advice: status === 'valid'
@@ -274,6 +281,15 @@ const typeOrAuto = (type) => type || 'auto';
 
 const listElements = async (input) => {
   assertSource(input);
+  if (input.pageObject) {
+    if (input.selector) throw new ToolInputError('selector cannot be combined with pageObject.');
+    const { page, object } = await withPage(input, async (page) => ({
+      page: await pageInfo(page),
+      object: await pageObjectInPage(page, input.pageObject.formSelector, input.limit || 25, Boolean(input.includeHidden))
+    }));
+    if (object.error) throw new ToolInputError(object.error);
+    return { ok: true, source: describeSource(input), page, pageObject: object };
+  }
   const selector = input.selector || null;
   const limit = input.limit || 25;
   const { page, listing } = await withPage(input, async (page) => ({

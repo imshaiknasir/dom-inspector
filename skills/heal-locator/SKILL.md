@@ -217,6 +217,8 @@ unique CSS/XPath path or `.nth()` fallback.
 `healed` is a claim about the replacement, not the original. Use `verified` and
 `fixed` for assertions; `previous` records the input's failure.
 
+The initial lookup and its index can be local to a frame. Check `verified.scope` and `verified.unique` before using a replacement. CSS and XPath verification includes reachable same-origin documents. An initially unique match can fail that broader check. Playwright verification starts at the main page and follows explicit frame steps.
+
 ## Decision rules
 
 | Situation | Action |

@@ -45,7 +45,12 @@ test('language: extension sources stay local-only', () => {
     const text = fs.readFileSync(file, 'utf8');
     for (const match of text.matchAll(/https?:\/\/[^\s"'`)]+/g)) {
       const url = match[0].replace(/[.,;]+$/, '');
-      assert.ok(allowed.has(url), `${path.relative(ROOT, file)} references ${url}`);
+      // XLSX writes these exact namespace and relationship identifiers to
+      // local XML parts. Do not allow a host-wide exception or any request.
+      const xlsx = path.basename(file) === 'maintenance.js' &&
+        /(?:xmlns(?::r)?|Type)="$/.test(text.slice(0, match.index)) &&
+        /^http:\/\/schemas\.openxmlformats\.org\/(?:package\/2006\/(?:content-types|relationships)|spreadsheetml\/2006\/main|officeDocument\/2006\/relationships(?:\/(?:officeDocument|worksheet))?)$/.test(url);
+      assert.ok(allowed.has(url) || xlsx, `${path.relative(ROOT, file)} references ${url}`);
     }
     assert.ok(!/\bfetch\s*\(/.test(text), `${path.relative(ROOT, file)} calls fetch`);
     assert.ok(!/\bXMLHttpRequest\b/.test(text), `${path.relative(ROOT, file)} uses XMLHttpRequest`);

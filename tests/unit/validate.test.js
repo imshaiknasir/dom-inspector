@@ -149,9 +149,12 @@ test('validate: getByLabel resolves form controls inside shadow roots', async ()
     root.innerHTML = '<label for="deep-input">Deep label</label><input id="deep-input">';
     const generated = DI.playwright.countExpr("page.getByLabel('Deep label')");
     const validated = DI.validate.test('playwright', "page.getByLabel('Deep label')");
+    const scoped = DI.validate.resolve("playwright", "page.locator('body').getByLabel('Deep label')");
+    const target = scoped.elements[0] === root.querySelector('input');
     host.remove();
-    return { generated, validated };
+    return { generated, validated, target };
   });
+  assert.equal(out.target, true);
   assert.equal(out.generated, 1);
   assert.equal(out.validated.ok, true);
   assert.equal(out.validated.count, 1);
@@ -266,4 +269,352 @@ test('validate: await-prefixed Playwright snippets are detected', async () => {
     return { type: DI.validate.detectType(expr), ok: result.ok, count: result.count, resultType: result.type };
   });
   assert.deepEqual(out, { type: 'playwright', ok: true, count: 1, resultType: 'playwright' });
+});
+
+test('validate: frame locators reject ambiguous frame matches', async () => {
+  const result = await page.evaluate(() => {
+    const a = document.createElement('iframe');
+    const b = document.createElement('iframe');
+    a.className = b.className = 'ambiguous-test-frame';
+    document.body.append(a, b);
+    const result = DI.validate.test('playwright', "page.frameLocator('.ambiguous-test-frame').locator('body')");
+    a.remove(); b.remove();
+    return { ok: result.ok, error: result.error };
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /multiple elements/);
+});
+
+test('validate: counts hidden duplicates in separate frames without merging their scopes', async () => {
+  const result = await page.evaluate(() => {
+    const frames = [document.createElement('iframe'), document.createElement('iframe')];
+    frames[0].id = frames[1].id = 'fixture-frame-dupe';
+    frames[1].style.display = 'none';
+    document.body.append(...frames);
+    for (const frame of frames) {
+      const host = frame.contentDocument.createElement('div');
+      host.attachShadow({ mode: 'open' }).innerHTML = '<input id="fixture-shadow-dupe">';
+      frame.contentDocument.body.append(host);
+    }
+    const target = frames[0].contentDocument.querySelector('div').shadowRoot.querySelector('input');
+    const result = {
+      frames: DI.validate.test('auto', '#fixture-frame-dupe').count,
+      inputs: DI.validate.test('auto', '#fixture-shadow-dupe').count,
+      local: DI.css.best(target).count
+    };
+    frames.forEach((frame) => frame.remove());
+    return result;
+  });
+  assert.deepEqual(result, { frames: 2, inputs: 2, local: 1 });
+});
+
+test('validate: quoted role names retain both quote styles and unsafe regex does not broaden the match', async () => {
+  const result = await page.evaluate(() => {
+    const button = document.createElement('button');
+    button.textContent = 'She said "don\'t"';
+    document.body.append(button);
+    const expr = DI.playwright.generate(button).find(item => item.type === 'getByRole' && item.selector.includes('exact: true')).selector;
+    const good = DI.validate.test('playwright', expr);
+    const bad = DI.validate.test('playwright', "page.getByRole('button', {name: /(a+)+$/})");
+    const invalid = DI.validate.test('playwright', "page.locator('[')");
+    const out = [good.count, good.elements[0] === button, DI.playwright.countExpr(expr), bad.count, bad.error, invalid.error];
+    button.remove();
+    return out;
+  });
+  assert.deepEqual(result.slice(0, 4), [1, true, 1, 0]);
+  assert.match(result[4], /unsupported/);
+  assert.match(result[5], /selector/i);
+});
+
+test('validate: engine prefixes stay inside frameLocator scope', async () => {
+  const result = await page.evaluate(() => DI.validate.test('playwright', "page.frameLocator('#frame').locator('css=#inner')").count);
+  assert.equal(result, 1);
+});
+
+test('validate: filter-like text inside quoted getByText arguments remains literal', async () => {
+  const result = await page.evaluate(() => {
+    const elements = ["Example .filter({hasText: 'hello'})", `Quote "one" and apostrophe 'two' \\ path .filter({hasText: 'hello'})`].map((text) => {
+      const el = document.createElement('p');
+      el.textContent = text;
+      document.body.append(el);
+      return el;
+    });
+    const results = elements.map((el) => {
+      const expr = `page.getByText(${JSON.stringify(el.textContent)}, { exact: true })`;
+      const found = DI.validate.resolve('playwright', expr);
+      return { count: found.elements.length, target: found.elements[0] === el, error: found.error, engine: DI.playwright.countExpr(expr) };
+    });
+    elements.forEach((el) => el.remove());
+    return results;
+  });
+  assert.deepEqual(result, [
+    { count: 1, target: true, error: null, engine: 1 },
+    { count: 1, target: true, error: null, engine: 1 }
+  ]);
+});
+
+test('validate: repeated filters apply quoted expressions and nth in order', async () => {
+  const result = await page.evaluate(() => {
+    const parent = document.createElement('div');
+    const texts = ["hello 'friend' first", "hello 'friend' skip", "hello 'friend' last", 'unrelated'];
+    for (const text of texts) {
+      const item = document.createElement('div');
+      item.className = 'filter-chain-fixture';
+      item.textContent = text;
+      parent.append(item);
+    }
+    document.body.append(parent);
+    const expr = `page.locator('.filter-chain-fixture').filter({ hasText: "hello 'friend'" }).filter({ hasNotText: 'skip' }).nth(1)`;
+    const found = DI.validate.resolve('playwright', expr);
+    const out = { count: found.elements.length, text: found.elements[0]?.textContent, error: found.error, engine: DI.playwright.countExpr(expr) };
+    parent.remove();
+    return out;
+  });
+  assert.deepEqual(result, { count: 1, text: "hello 'friend' last", error: null, engine: 1 });
+});
+
+test('validate: malformed filter chains return an error rather than partial matches', async () => {
+  const results = await page.evaluate(() => [
+    "page.locator('button').filter({ hasText: 'Save'",
+    "page.locator('button').filter({ hasText: 'Save' }).filter({ hasNotText: 'x' }",
+    "page.locator('button').filter({ hasText: 'Save' }).nth(nope)",
+    "page.locator('button').filter({ unsupported: 'Save' })",
+    "page.locator('button', { unsupported: 'Save' })"
+  ].map((expr) => {
+    const found = DI.validate.resolve('playwright', expr);
+    return { count: found.elements.length, error: found.error };
+  }));
+  for (const result of results) {
+    assert.equal(result.count, 0);
+    assert.ok(result.error, 'invalid expression should produce an error');
+  }
+});
+
+test('validate: quoted braces and visibility text in locator options and regex filters', async () => {
+  const result = await page.evaluate(() => {
+    const parent = document.createElement('div');
+    for (const text of ['Start { visible: false } alpha/42', 'Start { visible: false } beta/17', 'Start alpha/42']) {
+      const item = document.createElement('div');
+      item.className = 'filter-option-fixture';
+      item.textContent = text;
+      parent.append(item);
+    }
+    document.body.append(parent);
+    const expr = `page.locator('.filter-option-fixture', { hasText: '{ visible: false }' }).filter({ hasText: /alpha\\/42/ })`;
+    const found = DI.validate.resolve('playwright', expr);
+    const out = { count: found.elements.length, text: found.elements[0]?.textContent, error: found.error, engine: DI.playwright.countExpr(expr) };
+    parent.remove();
+    return out;
+  });
+  assert.deepEqual(result, { count: 1, text: 'Start { visible: false } alpha/42', error: null, engine: 1 });
+});
+
+test('validate: locator method names inside literals preserve target identity and real scopes', async () => {
+  const results = await page.evaluate(() => {
+    const wrapper = document.createElement('div');
+    const target = document.createElement('div');
+    target.id = 'method-literal-target';
+    target.textContent = "Example .getByRole('heading')";
+    target.setAttribute('data-method', "Example .getByRole('heading')");
+    const decoy = document.createElement('h2');
+    decoy.id = 'method-literal-decoy';
+    decoy.textContent = 'Decoy';
+    const regexText = document.createElement('p');
+    regexText.id = 'method-regex-target';
+    regexText.textContent = 'Example .getByText(/decoy/)';
+    const label = document.createElement('label');
+    label.htmlFor = 'method-label-target';
+    label.textContent = "Label .getByRole('heading')";
+    const input = document.createElement('input');
+    input.id = 'method-label-target';
+    const role = document.createElement('button');
+    role.id = 'method-role-target';
+    role.setAttribute('aria-label', "Example .getByText('decoy')");
+    const scope = document.createElement('section');
+    scope.className = 'method-scope-fixture';
+    const scoped = document.createElement('button');
+    scoped.id = 'method-scoped-target';
+    scoped.textContent = 'Choose target';
+    scope.append(scoped);
+    const outside = document.createElement('button');
+    outside.id = 'method-scoped-decoy';
+    outside.textContent = 'Choose target';
+    wrapper.append(target, decoy, regexText, label, input, role, scope, outside);
+    document.body.append(wrapper);
+    const cases = [
+      [`page.getByText(${JSON.stringify(target.textContent)}, { exact: true })`, target.id],
+      [`page.locator(${JSON.stringify(`[data-method="Example .getByRole('heading')"]`)})`, target.id],
+      [`page.getByText(${JSON.stringify(regexText.textContent)}, { exact: true })`, regexText.id],
+      [`page.getByLabel(${JSON.stringify(label.textContent)}, { exact: true })`, input.id],
+      [`page.getByRole('button', { name: ${JSON.stringify(role.getAttribute('aria-label'))}, exact: true })`, role.id],
+      [`page.locator('.method-scope-fixture').getByRole('button').filter({ hasText: 'Choose target' })`, scoped.id]
+    ];
+    const results = cases.map(([expression, expected]) => {
+      const result = DI.validate.resolve('playwright', expression);
+      return { expression, expected, ids: result.elements.map((el) => el.id), error: result.error, count: DI.playwright.countExpr(expression) };
+    });
+    wrapper.remove();
+    return results;
+  });
+  for (const result of results) {
+    assert.equal(result.error, null, result.expression);
+    assert.deepEqual(result.ids, [result.expected], result.expression);
+    assert.equal(result.count, 1, result.expression);
+  }
+});
+
+test('validate: locator intersections and unions preserve element identity and document order', async () => {
+  const root = page.locator('#set-operation-fixture');
+  await page.evaluate(() => {
+    const wrapper = document.createElement('div');
+    wrapper.id = 'set-operation-fixture';
+    wrapper.innerHTML = '<button id="set-first" class="set-item chosen">first</button><button id="set-second" class="set-item">second</button>';
+    document.body.append(wrapper);
+  });
+  try {
+    const cases = [
+      ["page.locator('.set-item').and(page.locator('.chosen'))", page.locator('.set-item').and(page.locator('.chosen'))],
+      ["page.locator('#set-second').or(page.locator('#set-first')).first()", page.locator('#set-second').or(page.locator('#set-first')).first()],
+      ["page.locator('.set-item').or(page.locator('#set-first'))", page.locator('.set-item').or(page.locator('#set-first'))]
+    ];
+    for (const [expression, real] of cases) {
+      const actual = await page.evaluate(expr => {
+        const result = DI.validate.resolve('playwright', expr);
+        return { ids: result.elements.map(node => node.id), error: result.error };
+      }, expression);
+      assert.equal(actual.error, null, expression);
+      assert.deepEqual(actual.ids, await real.evaluateAll(nodes => nodes.map(node => node.id)), expression);
+    }
+  } finally { await root.evaluate(node => node.remove()); }
+});
+
+test('validate: has and hasNot filter relative descendants', async () => {
+  const root = page.locator('#has-filter-fixture');
+  await page.evaluate(() => {
+    const wrapper = document.createElement('div');
+    wrapper.id = 'has-filter-fixture';
+    wrapper.innerHTML = '<section id="has-first" class="has-card"><span class="has-child">yes</span></section><section id="has-second" class="has-card"><span>no</span></section>';
+    document.body.append(wrapper);
+  });
+  try {
+    const cases = [
+      ["page.locator('.has-card').filter({ has: page.locator('.has-child') })", page.locator('.has-card').filter({ has: page.locator('.has-child') })],
+      ["page.locator('.has-card').filter({ hasNot: page.locator('.has-child') })", page.locator('.has-card').filter({ hasNot: page.locator('.has-child') })]
+    ];
+    for (const [expression, real] of cases) {
+      const actual = await page.evaluate(expr => {
+        const result = DI.validate.resolve('playwright', expr);
+        return { ids: result.elements.map(node => node.id), error: result.error };
+      }, expression);
+      assert.equal(actual.error, null, expression);
+      assert.deepEqual(actual.ids, await real.evaluateAll(nodes => nodes.map(node => node.id)), expression);
+    }
+  } finally { await root.evaluate(node => node.remove()); }
+});
+
+test('validate: contentFrame enters the selected iframe and rejects unsupported nested frame operands', async () => {
+  const result = await page.evaluate(() => {
+    const expression = "page.locator('#frame').contentFrame().locator('#inner')";
+    const valid = DI.validate.resolve('playwright', expression);
+    const invalid = DI.validate.resolve('playwright', "page.locator('body').filter({ has: page.frameLocator('#frame').locator('#inner') })");
+    return { ids: valid.elements.map(node => node.id), error: valid.error, invalidCount: invalid.elements.length, invalidError: invalid.error };
+  });
+  assert.equal(result.error, null);
+  assert.deepEqual(result.ids, ['inner']);
+  assert.equal(result.invalidCount, 0);
+  assert.ok(result.invalidError);
+});
+
+test('validate: malformed nested locator operands fail closed', async () => {
+  const expressions = [
+    "page.locator('button').and(page.locator('#save')",
+    "page.locator('button').or(page.locator('#save'), page.locator('#link'))",
+    "page.locator('button').filter({ has: page.locator('#save')",
+    "page.locator('button').filter({ hasNot: notALocator })",
+    "page.locator('#frame').contentFrame('unexpected').locator('#inner')"
+  ];
+  const results = await page.evaluate(cases => cases.map(expr => {
+    const result = DI.validate.resolve('playwright', expr);
+    return { count: result.elements.length, error: result.error };
+  }), expressions);
+  for (const [index, result] of results.entries()) {
+    assert.equal(result.count, 0, expressions[index]);
+    assert.ok(result.error, expressions[index]);
+  }
+});
+
+test('validate: within resolves relative positions per parent and stays tester-only', async () => {
+  await page.evaluate(() => {
+    const wrapper = document.createElement('div');
+    wrapper.id = 'within-fixture';
+    wrapper.innerHTML = '<section class="within-parent"><b id="w1" class="within-child"></b><b id="w2" class="within-child"></b></section><section class="within-parent"><b id="w3" class="within-child"></b><b id="w4" class="within-child"></b></section>';
+    document.body.append(wrapper);
+  });
+  try {
+    const cases = [
+      ["page.locator('.within-child').nth(1).within(page.locator('.within-parent'))", page.locator('.within-child').nth(1).within(page.locator('.within-parent'))],
+      ["page.locator('.within-child').within(page.locator('.within-parent')).first()", page.locator('.within-child').within(page.locator('.within-parent')).first()]
+    ];
+    for (const [expression, real] of cases) {
+      const actual = await page.evaluate(expr => {
+        const result = DI.validate.resolve('playwright', expr);
+        let actionError = false;
+        try { DI.validate.resolvePlaywright(expr); } catch (_) { actionError = true; }
+        return { ids: result.elements.map(node => node.id), error: result.error, actionError };
+      }, expression);
+      assert.equal(actual.error, null);
+      assert.deepEqual(actual.ids, await real.evaluateAll(nodes => nodes.map(node => node.id)));
+      assert.ok(actual.actionError);
+    }
+    const invalid = ["page.locator('b').within(notALocator)", "page.locator('b').within(page.frameLocator('#frame').locator('b'))", "page.locator('b').within(page.locator('section')", "page.locator('b').within(page.locator('section'), page.locator('div'))"];
+    const results = await page.evaluate(expressions => expressions.map(expr => DI.validate.resolve('playwright', expr)), invalid);
+    for (const result of results) { assert.ok(result.error); assert.equal(result.elements.length, 0); }
+  } finally { await page.locator('#within-fixture').evaluate(node => node.remove()); }
+});
+
+test('validate: getByLabel respects accessible label precedence', async () => {
+  await page.evaluate(() => {
+    const wrapper = document.createElement('div');
+    wrapper.id = 'label-precedence-fixture';
+    wrapper.innerHTML = '<label for="label-override">Original label</label><input id="label-override" aria-label="Override label"><span id="label-ref">Reference label</span><input id="label-reference" aria-label="Override label" aria-labelledby="label-ref"><label for="label-button">Native button label</label><button id="label-button"></button>';
+    document.body.append(wrapper);
+  });
+  try {
+    for (const name of ['Original label', 'Override label', 'Reference label', 'Native button label']) {
+      const actual = await page.evaluate(name => {
+        const result = DI.validate.resolve('playwright', `page.getByLabel(${JSON.stringify(name)})`);
+        return { ids: result.elements.map(node => node.id), error: result.error };
+      }, name);
+      assert.equal(actual.error, null);
+      assert.deepEqual(actual.ids, await page.getByLabel(name).evaluateAll(nodes => nodes.map(node => node.id)), name);
+    }
+  } finally { await page.locator('#label-precedence-fixture').evaluate(node => node.remove()); }
+});
+
+test('validate: text locators match displayed button input values', async () => {
+  await page.evaluate(() => {
+    const fixture = document.createElement('div');
+    fixture.id = 'text-input-fixture';
+    fixture.innerHTML = '<section id="text-input-parent">Before <input id="text-input-button" type="button" value="Old label"> After <input id="text-input-submit" type="submit" value="Submit label"><input id="text-input-reset" type="reset" value="Reset label"><input id="text-input-editable" value="Editable label"></section>';
+    document.body.append(fixture);
+    document.querySelector('#text-input-button').value = 'New label';
+  });
+  try {
+    const cases = [
+      ["page.getByText('New label')", page.getByText('New label')],
+      ["page.getByText(/Submit label/)", page.getByText(/Submit label/)],
+      ["page.getByText('Reset label', { exact: true })", page.getByText('Reset label', { exact: true })],
+      ["page.getByText('Before New label After')", page.getByText('Before New label After')],
+      ["page.getByText('Editable label')", page.getByText('Editable label')],
+      ["page.locator('text=New label')", page.locator('text=New label')]
+    ];
+    for (const [expression, real] of cases) {
+      const actual = await page.evaluate(expr => {
+        const result = DI.validate.resolve('playwright', expr);
+        return { ids: result.elements.map(node => node.id), error: result.error };
+      }, expression);
+      assert.equal(actual.error, null, expression);
+      assert.deepEqual(actual.ids, await real.evaluateAll(nodes => nodes.map(node => node.id)), expression);
+    }
+  } finally { await page.locator('#text-input-fixture').evaluate(node => node.remove()); }
 });

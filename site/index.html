@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DOM Inspector — Free Chrome extension for verified test locators</title>
+<meta name="description" content="Pick an element and copy verified locators for Playwright, Selenium, Cypress, CSS, and XPath. Free, local-first Chrome extension.">
+<meta name="theme-color" content="#f5f4ef">
+<link rel="canonical" href="https://imshaiknasir.github.io/dom-inspector/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="DOM Inspector — Free Chrome extension for test locators">
+<meta property="og:description" content="Generate and check Playwright, Selenium, CSS and XPath locators. Open source, with no sign-in or ads.">
+<meta property="og:url" content="https://imshaiknasir.github.io/dom-inspector/">
+<meta property="og:image" content="https://imshaiknasir.github.io/dom-inspector/icon-128.png">
+<meta property="og:image:alt" content="DOM Inspector">
+<meta name="twitter:card" content="summary">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"DOM Inspector","applicationCategory":"DeveloperApplication","operatingSystem":"Chrome 116 or later","description":"A local-first Chrome extension for generating and checking browser automation locators.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"license":"https://opensource.org/license/mit","url":"https://imshaiknasir.github.io/dom-inspector/","downloadUrl":"https://github.com/imshaiknasir/dom-inspector/archive/refs/heads/master.zip","softwareVersion":"1.1.0","image":"https://imshaiknasir.github.io/dom-inspector/icon.svg","isAccessibleForFree":true}</script>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="header wrap">
+<a class="brand" href="#top">
+<img src="icon.svg" alt="">
+<span>DOM Inspector</span>
+</a>
+<nav aria-label="Main navigation">
+<a href="#features">Features</a>
+<a href="#how">How it works</a>
+<a href="#install">Install</a>
+</nav>
+<a class="header-link" href="https://github.com/imshaiknasir/dom-inspector">View on GitHub <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></a>
+</header>
+<main id="top">
+<section class="hero wrap">
+<div class="hero-copy">
+<div class="eyebrow">
+<span class="dot">
+</span> DOM INSPECTOR FOR CHROME</div>
+<h1>Less guessing.<br>
+<em>More inspecting.</em>
+</h1>
+<p class="lede">Pick a page element and compare CSS, XPath and Playwright locators. Check the match count and highlight the exact target before you copy.</p>
+<div class="actions">
+<a class="button primary" href="#install">Get DOM Inspector <span><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></span>
+</a>
+<a class="button secondary" href="https://github.com/imshaiknasir/dom-inspector">Explore on GitHub <span><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></span>
+</a>
+</div>
+<p class="hero-note">✳ &nbsp; Free &amp; open source &nbsp; · &nbsp; Chrome 116+ &nbsp; · &nbsp; No account needed</p>
+</div>
+<div class="hero-art" aria-label="Illustration of an element being inspected">
+<div class="art-top">
+<span>THE PAGE</span>
+<span>THE LOCATORS</span>
+</div>
+<div class="browser">
+<div class="browser-bar">
+<div class="dots">● ● ●</div>
+<div class="address">example.com / checkout</div>
+<span><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></span>
+</div>
+<div class="browser-body">
+<div class="mock-page">
+<div class="mock-nav">
+<b>● &nbsp; STORE</b>
+<span>MENU &nbsp; BAG (1)</span>
+</div>
+<div class="mock-content">
+<small>YOUR BAG / 01</small>
+<div class="mock-heading">Ready when<br>you are.</div>
+<div class="mock-line">
+</div>
+<div class="mock-product">
+<div class="product-img">
+<div>
+</div>
+</div>
+<div>
+<b>Everyday tote</b>
+<p>Natural / One size</p>
+<b>$38.00</b>
+</div>
+</div>
+<div class="selected">
+<span>button.checkout</span>
+<div>Continue to checkout <b><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></b>
+</div>
+<div class="cursor"><svg width="24" height="28" viewBox="0 0 24 28" aria-hidden="true"><path fill="#ff6829" stroke="#fff" stroke-width="1.5" d="M2 2 22 16 14 17 19 24 14 27 9 19 3 25Z"/></svg></div>
+</div>
+<div class="mock-foot">Secure checkout &nbsp; · &nbsp; Easy returns</div>
+</div>
+</div>
+<div class="panel">
+<div class="panel-head">
+<div>
+<img src="icon.svg" alt="">
+<b>DOM Inspector</b>
+</div>
+<span>···</span>
+</div>
+<div class="panel-toolbar">
+<span>◉ &nbsp; Pick element</span>
+<span><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><circle cx="6" cy="6" r="4"/><path d="m9 9 5 5"/></svg> &nbsp; Filter</span>
+</div>
+<div class="panel-content">
+<div class="panel-label">SELECTED ELEMENT <span><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></span>
+</div>
+<div class="element">
+<b>&lt;button</b> <span>class</span>="checkout"<b>&gt;</b>
+<br>&nbsp; Continue to checkout<br>
+<b>&lt;/button&gt;</b>
+</div>
+<div class="panel-label locator-label">PLAYWRIGHT <span>Copy group</span>
+</div>
+<div class="locator">
+<div>
+<span class="tag">RECOMMENDED</span>
+<span class="unique">● &nbsp; 1 match</span>
+</div>
+<code>page.getByRole('button',<br>&nbsp; { name: 'Continue to checkout' })</code>
+<div class="locator-bottom">getByRole <span>Copy &nbsp; <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 5h9v9H5zM2 10V2h8"/></svg></span>
+</div>
+</div>
+<div class="panel-label locator-label">CSS <span>Copy group</span>
+</div>
+<div class="locator">
+<span class="unique">● &nbsp; 1 match</span>
+<code>button.checkout</code>
+<div class="locator-bottom">class <span>Copy &nbsp; <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 5h9v9H5zM2 10V2h8"/></svg></span>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="art-caption">
+<span>01 / PICK AN ELEMENT</span>
+<span>ILLUSTRATIVE EXAMPLE</span>
+</div>
+</div>
+</section>
+<section class="strip">
+<div class="wrap strip-inner">
+<span>BUILT FOR YOUR WORKFLOW</span>
+<div>Playwright <b>✳</b> Selenium <b>✳</b> Cypress <b>✳</b> CSS <b>✳</b> XPath</div>
+</div>
+</section>
+<section class="demo-section wrap" aria-labelledby="demo-title">
+  <div class="demo-intro">
+<div class="eyebrow">TRY IT / AN INTERACTIVE EXAMPLE</div>
+<h2 id="demo-title">Pick a target.<br>
+<em>See the locator.</em>
+</h2>
+<p>Choose a control in this sample checkout to see an example Playwright locator. The extension checks locators against the actual page you inspect.</p>
+</div>
+  <div class="demo-box">
+<div class="demo-label">SAMPLE CHECKOUT <span>SELECT A CONTROL BELOW</span>
+</div>
+<div class="demo-controls" role="group" aria-label="Sample checkout controls">
+<button type="button" data-locator="page.getByRole('button', { name: 'Continue to checkout' })" aria-pressed="true">Continue to checkout <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></button>
+<button type="button" data-locator="page.getByRole('button', { name: 'Apply discount' })" aria-pressed="false">Apply discount</button>
+<button type="button" data-locator="page.getByRole('button', { name: 'Return to shop' })" aria-pressed="false">Return to shop <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></button>
+</div>
+<div class="demo-result">
+<div class="demo-label">EXAMPLE PLAYWRIGHT LOCATOR <span>1 MATCH IN SAMPLE</span>
+</div>
+<code id="demo-code">page.getByRole('button', { name: 'Continue to checkout' })</code>
+<button type="button" id="copy-demo">Copy locator <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 5h9v9H5zM2 10V2h8"/></svg></button>
+<span id="copy-status" role="status">
+</span>
+</div>
+</div>
+</section>
+<section id="features" class="section wrap">
+<div class="section-heading">
+<div>
+<div class="eyebrow">01 / MADE FOR THE WORK</div>
+<h2>Good tests start<br>
+<em>with a good target.</em>
+</h2>
+</div>
+<p>From the first pick to the final assertion, keep the context you need close at hand.</p>
+</div>
+<div class="feature-grid">
+<article class="feature">
+<span class="feature-icon"><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="M1 8h4m6 0h4M8 1v4m0 6v4"/></svg></span>
+<span class="number">01</span>
+<h3>Pick with purpose</h3>
+<p>Hover to highlight, click to inspect. See the selected element and its context, including open shadow roots and same-origin frames.</p>
+</article>
+<article class="feature">
+<span class="feature-icon">✓</span>
+<span class="number">02</span>
+<h3>Know what matches</h3>
+<p>Review ranked locators with live match counts and uniqueness badges. Test and highlight to check that a locator points to the intended element.</p>
+</article>
+<article class="feature">
+<span class="feature-icon"><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></span>
+<span class="number">03</span>
+<h3>Take it to your tests</h3>
+<p>Copy framework-ready snippets for Playwright, Selenium and Cypress, alongside CSS and XPath. Save useful locators locally for later.</p>
+</article>
+</div>
+</section>
+<section id="how" class="workflow">
+<div class="wrap workflow-grid">
+<div>
+<div class="eyebrow light">02 / A SHORTER PATH</div>
+<h2>From page to<br>
+<em>test, in context.</em>
+</h2>
+<p>Inspect in the DevTools Elements sidebar or Chrome side panel. The compact toolbar popup keeps the essentials a click away.</p>
+<a href="#install" class="text-link">Get started <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></a>
+</div>
+<div class="steps">
+<div>
+<span>01</span>
+<h3>Pick an element</h3>
+<p>Start the picker, hover over the page, and click your target.</p>
+</div>
+<div>
+<span>02</span>
+<h3>Review the candidates</h3>
+<p>Compare strategies and live counts. A unique match is a useful start. Check it is the right element.</p>
+</div>
+<div>
+<span>03</span>
+<h3>Copy, test, keep moving</h3>
+<p>Copy a locator, test and highlight it, or save it for your next session.</p>
+</div>
+</div>
+</div>
+</section>
+<section class="local wrap">
+<div class="local-mark">✳</div>
+<div>
+<div class="eyebrow">03 / YOUR WORK STAYS YOURS</div>
+<h2>Local by design.<br>
+<em>Open by default.</em>
+</h2>
+<p>DOM Inspector runs on your machine. No accounts, ads, analytics, remote scripts, or license checks. Explicit saves and settings stay local; optional recent history lasts one browser session.</p>
+<a class="text-link dark" href="https://github.com/imshaiknasir/dom-inspector">Read the source <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></a>
+</div>
+<div class="local-aside">
+<span>THE SMALL PRINT</span>
+<strong>Free to use.<br>Free to inspect.</strong>
+<p>Open source under the MIT license.</p>
+</div>
+</section>
+<section class="faq wrap" id="faq">
+<div>
+<div class="eyebrow">GOOD TO KNOW</div>
+<h2>Questions,<br>
+<em>answered.</em>
+</h2>
+</div>
+<div>
+<details>
+<summary>Is DOM Inspector free?</summary>
+<p>Yes. It is free and open source under the MIT license.</p>
+</details>
+<details>
+<summary>Where does my data go?</summary>
+<p>The extension runs locally, without accounts, ads, analytics, or remote scripts. The latest pick is kept in session storage. Optional recent history is off by default. Explicit saves and settings persist in local extension storage and can include full source URLs and locator values.</p>
+</details>
+<details>
+<summary>Does a unique locator guarantee the right element?</summary>
+<p>No. A single match can still be a different element. Use Test &amp; highlight to check the intended target, and pick again after the page changes.</p>
+</details>
+<details>
+<summary>Can I inspect an iframe or a shadow root?</summary>
+<p>For a reachable same-origin iframe, look for a Playwright frameLocator chain. CSS and Playwright can find elements in open shadow roots. XPath cannot cross a shadow boundary. Closed roots expose only the host in DOM Inspector. An inaccessible frame ancestor can prevent a complete path.</p>
+</details>
+<details>
+<summary>Why does it request site access?</summary>
+<p>The picker needs content scripts in the documents you inspect. By default the extension requests access to all sites and loads scripts at document start. You can restrict site access in Chrome. Reload after changing permissions and avoid sensitive pages.</p>
+</details>
+<details>
+<summary>Which browsers are supported?</summary>
+<p>The extension requires Chrome 116 or newer. Automated checks run in Chromium. Other Chromium browsers may load the unpacked extension.</p>
+</details>
+</div>
+</section>
+<section id="install" class="install">
+<div class="wrap install-grid">
+<div>
+<div class="eyebrow">04 / GET STARTED</div>
+<h2>Make your next<br>
+<em>pick count.</em>
+</h2>
+<p>Load the extension unpacked in Chrome. No build step is required.</p>
+<a class="button primary" href="https://github.com/imshaiknasir/dom-inspector/archive/refs/heads/master.zip">Download source ZIP <span><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></span>
+</a>
+</div>
+<div class="install-card">
+<div class="card-title">
+<span>INSTALL / CHROME 116+</span>
+<span><svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></span>
+</div>
+<ol>
+<li>Extract the ZIP. Keep the dom-inspector-master folder on your computer.</li>
+<li>Open <code>chrome://extensions</code> and turn on <strong>Developer mode</strong>.</li>
+<li>Select <strong>Load unpacked</strong> and choose the folder containing <code>manifest.json</code>.</li>
+<li>Open an HTTP(S) page and click the extension icon, or open DevTools → Elements → DOM Inspector. Reload tabs that were already open.</li>
+</ol>
+<p>Chrome internal pages, new tabs, and the Chrome Web Store cannot run content scripts.</p>
+</div>
+</div>
+</section>
+</main>
+<footer>
+<div class="wrap footer-inner">
+<a class="brand" href="#top">
+<img src="icon.svg" alt="">
+<span>DOM Inspector</span>
+</a>
+<p>Built for a closer look.</p>
+<div>
+<a href="https://github.com/imshaiknasir/dom-inspector">GitHub <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M3 3h10v10"/></svg></a>
+<a href="https://github.com/imshaiknasir/dom-inspector/blob/master/PRIVACY.md">Privacy</a>
+<span>MIT License</span>
+</div>
+</div>
+</footer>
+<script src="app.js" defer>
+</script>
+</body>
+</html>

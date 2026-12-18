@@ -33,7 +33,7 @@
     );
     if (call) return call[2];
     const testId = value.match(/^(?:await\s+)?page\.getByTestId\(\s*(['"])([\s\S]*?)\1\s*\)\s*;?$/);
-    if (testId) return `[data-testid="${attrValue(testId[2])}"]`;
+    if (testId) return `[${U.cssEscape(DI.playwright.testIdAttribute())}="${attrValue(U.unescapeString(testId[2]))}"]`;
     return value;
   };
 
@@ -210,7 +210,7 @@
       else if (type === "alt") total += nameScore([U.attr(el, "alt")], token);
       else if (type === "title") total += nameScore([U.attr(el, "title")], token);
       else if (type === "testid") {
-        const raw = U.rawAttr(el, "data-testid");
+        const raw = U.rawAttr(el, DI.playwright.testIdAttribute());
         total += raw === token ? 28 : raw.trim() === token.trim() ? 22 : raw.includes(token) ? 12 : 0;
       }
       else if (type === "text") total += nameScore([text, accessibleName()], token);
@@ -222,7 +222,7 @@
     const docs = [];
     if (!doc || seen.has(doc)) return docs;
     seen.add(doc);
-    for (const frame of doc.querySelectorAll("iframe, frame")) {
+    for (const frame of U.deepQueryAll("iframe, frame", doc)) {
       let child = null;
       try { child = frame.contentDocument || frame.contentWindow.document; } catch (_) { continue; }
       if (!child) continue;
@@ -270,7 +270,7 @@
       const id = U.attr(frame, "id");
       if (id) return "#" + U.cssEscape(id);
       const name = U.attr(frame, "name");
-      if (name) return `[name="${name.replace(/"/g, '\\"')}"]`;
+      if (name) return `[name="${U.cssAttr(name)}"]`;
       const best = DI.css.best(frame);
       return best && best.selector ? best.selector : "iframe";
     });
@@ -297,7 +297,7 @@
     };
   };
 
-  const fix = (input, candidates) => {
+  const fix = (input, candidates, remember) => {
     const original = String(input == null ? "" : input).trim();
     const attempts = [];
     const hasRegex = /(?:name|hasText):\s*\//.test(original);
@@ -305,17 +305,20 @@
     const first = normalize(original);
     if (first && first !== original) attempts.push(first);
     for (const value of attempts) {
-      const result = DI.validate.test("auto", value);
+      // Panel proposals must use the same scope as their verification.
+      const result = DI.validate.test("auto", value, { aggregateFrames: Boolean(remember) });
       if (result.ok) {
         const el = result.elements.find((node) => node && node.nodeType === 1) || null;
         let locators = null;
         if (el) {
+          remember?.(el);
           try { locators = locatorsFor(el); } catch (_) { locators = null; }
         }
         return {
           ok: true,
           repaired: value !== original,
           fixed: value,
+          ambiguous: result.count > 1,
           count: result.count,
           type: result.type,
           element: el ? { tag: U.tagOf(el), id: U.attr(el, "id"), text: U.normalizeText(el.textContent).slice(0, 80) } : null,
@@ -350,14 +353,15 @@
       return { ok: false, fixed: first || original, error: "No matching element found", tokens: list };
     }
     let locators = null;
+    remember?.(found.element);
     try { locators = locatorsFor(found.element); } catch (_) { locators = null; }
     const fixed = (locators && (locators.css || locators.xpath)) || first || original;
     return {
       ok: true,
       repaired: true,
       fixed,
-      type: locators.css ? "css" : "xpath",
-      count: 1,
+      type: locators && locators.css ? "css" : "xpath",
+      count: locators && locators.css ? locators.matchCount : null,
       score: found.score,
       element: { tag: U.tagOf(found.element), id: U.attr(found.element, "id"), text: U.normalizeText(found.element.textContent).slice(0, 80) },
       locators
@@ -372,5 +376,18 @@
     return list.map((value) => fix(value, candidates));
   };
 
-  DI.repair = { normalize, tokens, fix, fixMany };
+  // A new proposal supersedes any older one in this isolated world. Keep no
+  // DOM nodes alive and never send nodes, URLs or fingerprints as proof.
+  let proposal;
+  const propose = (value) => {
+    proposal = null;
+    const result = fix(value, undefined, node => {
+      const id = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+      proposal = { id, node: new WeakRef(node) };
+    });
+    if (proposal) result.proposalId = proposal.id;
+    return result;
+  };
+  const verifies = (id, node) => Boolean(id && proposal?.id === id && node?.isConnected && proposal.node.deref() === node);
+  DI.repair = { normalize, tokens, fix, fixMany, propose, verifies };
 })();

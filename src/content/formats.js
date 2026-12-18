@@ -3,14 +3,15 @@
   const DI = (globalThis.DI = globalThis.DI || {});
   const U = DI.util;
 
-  const q = (value) => `'${String(value).replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+  const q = (value) => `'${String(value).replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029")}'`;
+  const javaString = (value) => JSON.stringify(String(value));
 
   const generate = (el) => {
     const css = (DI.css.best(el) || {}).selector || "";
     const xp = (DI.xpath.best(el) || {}).xpath || "";
     const id = U.attr(el, "id");
     const name = U.rawAttr(el, "name");
-    const cls = U.attr(el, "class");
+    const cls = U.attr(el, "class").split(/\s+/).filter(Boolean)[0] || "";
     const tag = U.tagOf(el);
     const text = U.normalizeText(el.textContent);
     const linkText = tag === "a" ? text : "";
@@ -65,29 +66,32 @@
     const css = (DI.css.best(el) || {}).selector || "";
     const xp = (DI.xpath.best(el) || {}).xpath || "";
     const out = [];
+    const frames = U.iframeChain();
+    const inFrame = window.top !== window.self;
+    const inShadow = U.isInShadow(el);
+    const contextWarning = inFrame || inShadow
+      ? `// Selector is scoped to the ${inShadow ? "shadow root" : "frame document"}; enter ${inFrame && inShadow ? "the frame and shadow root" : inShadow ? "the shadow root" : "the frame"} before using it.\n`
+      : "";
     if (css) {
-      out.push({ type: "cypress-css", code: `cy.get(${q(css)})` });
-      out.push({ type: "jquery", code: `$(${q(css)})` });
-      out.push({ type: "js", code: `document.querySelector(${q(css)})` });
+      out.push({ type: "cypress-css", code: `${contextWarning}cy.get(${q(css)})` });
+      out.push({ type: "jquery", code: `${contextWarning}$(${q(css)})` });
+      out.push({ type: "js", code: `${contextWarning}document.querySelector(${q(css)})` });
     }
     if (xp) {
-      out.push({ type: "cypress-xpath", code: `cy.xpath(${q(xp)})` });
-      out.push({ type: "js-xpath", code: `document.evaluate(${q(xp)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue` });
+      out.push({ type: "cypress-xpath", code: `${contextWarning}cy.xpath(${q(xp)})` });
+      out.push({ type: "js-xpath", code: `${contextWarning}document.evaluate(${q(xp)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue` });
     }
 
     out.push({ type: "testRigor", code: testRigorPath(el) });
 
-    const frames = U.iframeChain();
     if (frames.length) {
       const frameCss = frames.map((frame) => {
-        const id = U.attr(frame, "id");
-        if (id) return `#${U.cssEscape(id)}`;
-        const name = U.attr(frame, "name");
-        if (name) return `[name="${U.cssAttr(name)}"]`;
         const best = DI.css.best(frame);
-        return best && best.selector ? best.selector : "iframe";
+        return best && best.count === 1 ? best.selector : DI.css.absolutePath(frame);
       });
-      out.push({ type: "selenium-frame", code: frameCss.map((sel) => `driver.switchTo().frame(driver.findElement(By.cssSelector(${q(sel)})))`).join("\n") });
+      const frameWarning = frames.some((frame) => U.isInShadow(frame))
+        ? "// Enter each frame's enclosing shadow roots before switching to it.\n" : "";
+      out.push({ type: "selenium-frame", code: frameWarning + frameCss.map((sel) => `driver.switchTo().frame(driver.findElement(By.cssSelector(${javaString(sel)})));`).join("\n") });
     }
 
     // shadowChain is innermost-first; both snippet families have to enter the
@@ -99,14 +103,15 @@
         code += `.find(${q(hosts[i])}).shadow()`;
       }
       code += `.find(${q(css)})`;
-      out.push({ type: "cypress-shadow", code });
+      out.push({ type: "cypress-shadow", code: (inFrame ? "// Enter the frame before using this shadow chain.\n" : "") + code });
     }
     if (hosts.length && css) {
       const lines = hosts.map((hostCss, index) => {
         const source = index === 0 ? "driver" : `root${index}`;
-        return `SearchContext root${index + 1} = ${source}.findElement(By.cssSelector(${q(hostCss)})).getShadowRoot();`;
+        return `SearchContext root${index + 1} = ${source}.findElement(By.cssSelector(${javaString(hostCss)})).getShadowRoot();`;
       });
-      lines.push(`root${hosts.length}.findElement(By.cssSelector(${q(css)}))`);
+      lines.push(`root${hosts.length}.findElement(By.cssSelector(${javaString(css)}));`);
+      if (inFrame) lines.unshift("// Switch into the frame before using this shadow chain.");
       out.push({ type: "selenium-shadow", code: lines.join("\n") });
     }
     return out;

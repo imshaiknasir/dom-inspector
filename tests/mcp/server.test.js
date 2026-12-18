@@ -15,6 +15,9 @@ const FIXTURE = fs.readFileSync(path.join(ROOT, 'tests', 'fixture.html'), 'utf8'
 let client;
 let server;
 let crossServer;
+let blockedServer;
+let blockedURL;
+let blockedHits = 0;
 let baseURL;
 let stderr = '';
 
@@ -29,6 +32,18 @@ const call = async (name, args) => {
 const toolNames = ['generate_locators', 'verify_locator', 'heal_locator', 'list_elements'];
 
 before(async () => {
+  blockedServer = http.createServer((request, response) => {
+    blockedHits += 1;
+    if (request.url === '/landing') {
+      response.writeHead(200, { 'content-type': 'text/html' });
+      response.end('<button id="outside-fixture">Outside fixture</button>');
+      return;
+    }
+    response.writeHead(204);
+    response.end();
+  });
+  await new Promise((resolve) => blockedServer.listen(0, '127.0.0.1', resolve));
+  blockedURL = `http://127.0.0.1:${blockedServer.address().port}/`;
   crossServer = http.createServer((request, response) => {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     response.end('<!doctype html><button id="cross-only">Cross only</button>');
@@ -39,6 +54,21 @@ before(async () => {
     if (request.url === '/favicon.ico') {
       response.writeHead(204);
       response.end();
+      return;
+    }
+    if (request.url === '/redirect') {
+      response.writeHead(302, { location: blockedURL + 'landing' });
+      response.end();
+      return;
+    }
+    if (request.url === '/blocked-image') {
+      response.writeHead(200, { 'content-type': 'text/html' });
+      response.end(`<!doctype html><img src="${blockedURL}image"><button id="local">Local</button>`);
+      return;
+    }
+    if (request.url === '/verify-frames') {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(`<!doctype html><button class="shared">Main</button><iframe srcdoc="&lt;button class='shared'&gt;Child&lt;/button&gt;&lt;button id='child-only'&gt;Child only&lt;/button&gt;"></iframe>`);
       return;
     }
     if (request.url === '/cross-frame') {
@@ -56,6 +86,9 @@ before(async () => {
     command: process.execPath,
     args: [SERVER],
     cwd: ROOT,
+    env: {
+      DI_MCP_ALLOWED_ORIGINS: [new URL(baseURL).origin, new URL(crossURL).origin].join(',')
+    },
     stderr: 'pipe'
   });
   if (transport.stderr) transport.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
@@ -67,6 +100,7 @@ after(async () => {
   if (client) await client.close().catch(() => {});
   if (server) await new Promise((resolve) => server.close(resolve));
   if (crossServer) await new Promise((resolve) => crossServer.close(resolve));
+  if (blockedServer) await new Promise((resolve) => blockedServer.close(resolve));
   if (process.env.DI_MCP_DEBUG) process.stderr.write(stderr);
 });
 
@@ -84,6 +118,64 @@ test('MCP: server advertises every tool with a JSON input schema', { timeout: 60
   assert.ok(generate.inputSchema.properties.html);
   const heal = listed.tools.find((tool) => tool.name === 'heal_locator');
   assert.ok(heal.inputSchema.properties.prefer);
+});
+
+test('URL sources reject disallowed schemes, credentials and origins without revealing input', { timeout: 60000 }, async () => {
+  const inputs = [
+    'file:///private/example.html',
+    'data:text/html,<button>example</button>',
+    'http://test-user:test-password@127.0.0.1/',
+    'https://shop.example.test/private?token=example',
+    blockedURL + 'unlisted'
+  ];
+  const argsByTool = {
+    generate_locators: { target: { css: '#save' } },
+    verify_locator: { locator: '#save' },
+    heal_locator: { locator: '#save' },
+    list_elements: {}
+  };
+  let genericError;
+  for (const [name, args] of Object.entries(argsByTool)) {
+    for (const url of inputs) {
+      const { result, data } = await call(name, { ...args, url });
+      assert.equal(result.isError, true);
+      assert.equal(data.errorType, 'invalid-input');
+      assert.equal(typeof data.error, 'string');
+      assert.ok(data.error.length > 0);
+      if (genericError === undefined) genericError = data.error;
+      assert.equal(data.error, genericError);
+      assert.doesNotMatch(JSON.stringify(result), /(?:file:|data:|https?:\/\/|test-user|test-password|shop\.example\.test|token=)/i);
+    }
+  }
+  assert.equal(blockedHits, 0);
+});
+
+test('an allowed page cannot fetch an image from an unlisted port through routing', { timeout: 60000 }, async () => {
+  const beforeHits = blockedHits;
+  const { data } = await call('list_elements', { url: baseURL + 'blocked-image', waitUntil: 'load' });
+  assert.ok(data.elements.some(element => element.id === 'local'));
+  assert.equal(blockedHits, beforeHits);
+});
+
+test('raw HTML blocks subresource network requests', { timeout: 60000 }, async () => {
+  const beforeHits = blockedHits;
+  const { result, data } = await call('list_elements', {
+    html: `<!doctype html><img src="${blockedURL}image"><button id="offline">Offline</button>`,
+    waitUntil: 'load'
+  });
+  assert.equal(result.isError, undefined);
+  assert.equal(data.ok, true);
+  assert.ok(data.elements.some(element => element.id === 'offline'));
+  assert.equal(blockedHits, beforeHits);
+});
+
+test('a redirect to an unlisted origin never returns a locator analysis', async () => {
+  const { result, data } = await call('list_elements', { url: baseURL + 'redirect' });
+  // The destination may receive the HTTP request before the final URL check.
+  assert.equal(result.isError, true);
+  assert.equal(data.ok, false);
+  assert.equal(data.elements, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /outside-fixture/);
 });
 
 test('generate_locators: CSS target on a URL returns all five formats', { timeout: 60000 }, async () => {
@@ -245,6 +337,43 @@ test('verify_locator: unique, non-unique, and missing results', { timeout: 60000
   assert.match(missing.data.advice, /No match/);
 });
 
+test('verify_locator: counts accessible frames and respects Playwright page scope', { timeout: 60000 }, async () => {
+  for (const [locator, type] of [['.shared', 'css'], ["//button[@class='shared']", 'xpath']]) {
+    const { data } = await call('verify_locator', { url: baseURL + 'verify-frames', locator, type, maxMatches: 1 });
+    assert.equal(data.matchCount, 2);
+    assert.equal(data.unique, false);
+    assert.equal(data.matches.length, 1);
+    assert.equal(data.scope, 'accessible-frames');
+  }
+  const healed = await call('heal_locator', { url: baseURL + 'verify-frames', locator: '.shared' });
+  assert.equal(healed.data.ok, false);
+  assert.equal(healed.data.status, 'not-unique');
+  assert.equal(healed.data.verified.matchCount, 2);
+  assert.equal(healed.data.verified.unique, false);
+  assert.doesNotMatch(healed.data.advice, /already unique/);
+  const child = await call('verify_locator', { url: baseURL + 'verify-frames', locator: '#child-only' });
+  assert.equal(child.data.matchCount, 1);
+  assert.equal(child.data.unique, true);
+  assert.ok(child.data.matches[0].frame);
+  const pw = await call('verify_locator', { url: baseURL + 'verify-frames', locator: "page.locator('.shared')" });
+  assert.equal(pw.data.matchCount, 1);
+  assert.equal(pw.data.scope, 'main-frame');
+  const pwChild = await call('verify_locator', { url: baseURL + 'verify-frames', locator: "page.locator('#child-only')" });
+  assert.equal(pwChild.data.matchCount, 0);
+  const explicit = await call('verify_locator', {
+    url: baseURL + 'verify-frames', locator: "page.frameLocator('iframe').locator('#child-only')"
+  });
+  assert.equal(explicit.data.matchCount, 1);
+  assert.equal(explicit.data.matches[0].id, 'child-only');
+  const siblings = await call('verify_locator', {
+    html: '<iframe srcdoc="<button>One</button>"></iframe><iframe srcdoc="<button>Two</button>"></iframe>',
+    locator: '//button', waitUntil: 'load'
+  });
+  assert.equal(siblings.data.matchCount, 2);
+  assert.equal(siblings.data.unique, false);
+  assert.deepEqual(siblings.data.matches.map(match => match.text), ['One', 'Two']);
+});
+
 test('verify_locator: parser errors are reported and not thrown', { timeout: 60000 }, async () => {
   const { result, data } = await call('verify_locator', { url: baseURL, locator: 'div[', type: 'css' });
   assert.equal(result.isError, undefined);
@@ -354,6 +483,37 @@ test('list_elements: an invalid selector is an input error', { timeout: 60000 },
   assert.equal(result.isError, true);
   assert.equal(data.errorType, 'invalid-input');
   assert.ok(data.error);
+});
+
+test('list_elements: page objects scope forms and verify each locator', { timeout: 60000 }, async () => {
+  const html = '<form id="login"><input id="email" name="email" value="secret-editable-value">' +
+    '<button id="submit">Submit</button><input id="hidden" style="display:none"></form>' +
+    '<input id="external" form="login"><form id="other"><button>Other</button></form>' +
+    '<iframe srcdoc="<button>Frame</button>"></iframe>';
+  const { data } = await call('list_elements', { html, pageObject: { formSelector: '#login' } });
+  assert.equal(data.pageObject.scope, 'form');
+  assert.equal(data.pageObject.total, 2);
+  assert.equal(data.pageObject.entries.length, 2);
+  assert.ok(!JSON.stringify(data.pageObject).includes('secret-editable-value'));
+  for (const [index, entry] of data.pageObject.entries.entries()) {
+    assert.ok(entry.locator);
+    const checked = await call('verify_locator', { html, locator: entry.locator, type: 'playwright' });
+    assert.equal(checked.data.unique, true);
+    assert.equal(checked.data.matches[0].id, ['email', 'submit'][index]);
+  }
+  const hidden = await call('list_elements', { html, pageObject: { formSelector: '#login' }, includeHidden: true });
+  assert.equal(hidden.data.pageObject.total, 3);
+  assert.deepEqual(hidden.data.pageObject.entries.map(entry => entry.name), ['email', 'submit', 'hidden']);
+  const page = await call('list_elements', { html, pageObject: {}, limit: 1 });
+  assert.equal(page.data.pageObject.total, 4);
+  assert.equal(page.data.pageObject.entries.length, 1);
+  const invalid = await call('list_elements', { html, pageObject: { formSelector: 'form' } });
+  assert.equal(invalid.result.isError, true);
+  assert.equal(invalid.data.errorType, 'invalid-input');
+  const malformed = await call('list_elements', { html, pageObject: { formSelector: 'form[' } });
+  assert.equal(malformed.data.errorType, 'invalid-input');
+  const conflict = await call('list_elements', { html, selector: 'button', pageObject: {} });
+  assert.equal(conflict.data.errorType, 'invalid-input');
 });
 
 test('input validation: url/html exclusivity and target selection fail closed', { timeout: 60000 }, async () => {

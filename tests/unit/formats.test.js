@@ -27,8 +27,8 @@ test('formats: Selenium values for an element with id, classes and text', async 
   assert.equal(byType.id.count, 1);
   assert.equal(byType.cssSelector.count, 1);
   assert.equal(byType.xpath.count, 1);
-  assert.equal(byType.className.value, 'btn primary');
-  assert.equal(byType.className.count, 1);
+  assert.equal(byType.className.value, 'btn');
+  assert.equal(byType.className.count, 2);
   assert.equal(byType.tagName.value, 'button');
   assert.equal(byType.tagName.count, 4);
 });
@@ -198,6 +198,7 @@ test('formats: frame snippets switch into the enclosing iframe', async () => {
   assert.ok(out.frame);
   assert.match(out.frame.code, /switchTo\(\)\.frame/);
   assert.match(out.frame.code, /#frame/);
+  assert.match(out.frame.code, /By\.cssSelector\("#frame"\)\)\);/);
 });
 
 test('formats: shadow Selenium snippet enters each shadow root', async () => {
@@ -209,6 +210,27 @@ test('formats: shadow Selenium snippet enters each shadow root', async () => {
   assert.match(out.code, /getShadowRoot\(\)/);
   assert.match(out.code, /#host/);
   assert.match(out.code, /findElement\(By\.cssSelector/);
+  assert.match(out.code, /By\.cssSelector\("#host"\)/);
+  assert.match(out.code, /By\.cssSelector\("#shadowbtn"\)\);$/);
+});
+
+test('formats: scoped snippets explain frame and shadow context', async () => {
+  const frame = page.frames().find((candidate) => candidate !== page.mainFrame());
+  await injectGenerators(frame);
+  const rows = await frame.evaluate(() => {
+    const host = document.createElement('div');
+    host.id = 'nested-host';
+    document.body.appendChild(host);
+    const el = host.attachShadow({ mode: 'open' }).appendChild(document.createElement('button'));
+    el.id = 'nested-button';
+    const result = DI.formats.formats(el);
+    host.remove();
+    return result;
+  });
+  const byType = Object.fromEntries(rows.map((row) => [row.type, row.code]));
+  assert.match(byType['cypress-css'], /enter the frame and shadow root/);
+  assert.match(byType['cypress-shadow'], /Enter the frame/);
+  assert.match(byType['selenium-shadow'], /Switch into the frame/);
 });
 
 test('formats: name values keep their declared whitespace', async () => {
